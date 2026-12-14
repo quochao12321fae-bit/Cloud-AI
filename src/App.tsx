@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Upload } from 'lucide-react';
 import type {
   AppSettings,
   ChatMessage,
@@ -6,9 +7,11 @@ import type {
   DiagnosticErrorInfo,
   ImageAspectRatio,
   InputMode,
+  MessageAttachment,
   ProviderId,
   StorageStatus,
 } from './types';
+import { processMediaFiles } from './lib/mediaUtils';
 import { createDefaultSettings, PROVIDER_ORDER } from './lib/providers';
 import { applyDiscoveryToProvider, type DiscoveryResult } from './lib/modelDiscovery';
 import {
@@ -41,10 +44,19 @@ function generateId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function deriveSessionTitle(text: string): string {
+function deriveSessionTitle(text: string, attachments?: MessageAttachment[]): string {
   const cleaned = text.replace(/\s+/g, ' ').trim();
-  if (!cleaned) return 'Đoạn chat mới';
-  return cleaned.length > 48 ? `${cleaned.slice(0, 48)}…` : cleaned;
+  if (cleaned) {
+    return cleaned.length > 48 ? `${cleaned.slice(0, 48)}…` : cleaned;
+  }
+  if (attachments && attachments.length > 0) {
+    const hasVideo = attachments.some((a) => a.type === 'video');
+    const hasImage = attachments.some((a) => a.type === 'image');
+    if (hasVideo && !hasImage) return 'Phân tích video';
+    if (hasImage && !hasVideo) return 'Phân tích hình ảnh';
+    return 'Phân tích tệp đính kèm';
+  }
+  return 'Đoạn chat mới';
 }
 
 export default function App() {
@@ -87,6 +99,10 @@ export default function App() {
   }, []);
 
   const [inputText, setInputText] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<MessageAttachment[]>([]);
+  const [isProcessingFiles, setIsProcessingFiles] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatingLabel, setGeneratingLabel] = useState('Đang xử lý...');
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -193,6 +209,80 @@ export default function App() {
       ...settings,
       aspectRatio,
     });
+  };
+
+  const handleAddFiles = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      const MAX_ATTACHMENTS = 6;
+      setIsProcessingFiles(true);
+      try {
+        const { attachments: processed, warnings } = await processMediaFiles(files);
+        if (processed.length > 0) {
+          setPendingAttachments((prev) => {
+            const remaining = Math.max(0, MAX_ATTACHMENTS - prev.length);
+            if (remaining === 0) {
+              showToast(`Tối đa ${MAX_ATTACHMENTS} tệp đính kèm mỗi tin nhắn.`);
+              return prev;
+            }
+            if (processed.length > remaining) {
+              showToast(`Chỉ đính kèm tối đa ${MAX_ATTACHMENTS} tệp mỗi tin nhắn.`);
+            }
+            return [...prev, ...processed.slice(0, remaining)];
+          });
+        }
+        if (warnings.length > 0) {
+          showToast(warnings[0]);
+        }
+      } finally {
+        setIsProcessingFiles(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleRemoveAttachment = useCallback((attachmentId: string) => {
+    setPendingAttachments((prev) => prev.filter((item) => item.id !== attachmentId));
+  }, []);
+
+  const handleSwitchToGemini = useCallback(() => {
+    persistSettingsUpdate({
+      ...latestSettingsRef.current,
+      activeProviderId: 'gemini',
+    });
+    showToast('Đã chuyển sang Google Gemini để phân tích video gốc');
+  }, [persistSettingsUpdate, showToast]);
+
+  const handleWorkspaceDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleWorkspaceDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleWorkspaceDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleWorkspaceDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (dropped.length > 0) {
+      void handleAddFiles(dropped);
+    }
   };
 
   const handleNewChat = () => {
@@ -322,12 +412,29 @@ export default function App() {
     const activeProvider =
       latestSettingsRef.current.providers[latestSettingsRef.current.activeProviderId];
     const effectiveMode = modeOverride ?? latestSettingsRef.current.mode;
+    const latestUserMsg = [...targetSession.messages].reverse().find((m) => m.role === 'user');
+    const latestAttachments = latestUserMsg?.attachments || [];
+    const fastImg = checkFastImagePrefix(promptText).matched;
+
     const isLikelyImage =
       effectiveMode === 'image' ||
       (Boolean(activeProvider.imageOnly) && effectiveMode !== 'chat') ||
-      (effectiveMode === 'auto' && checkFastImagePrefix(promptText).matched);
+      (effectiveMode === 'auto' && fastImg);
 
-    setGeneratingLabel(isLikelyImage ? 'Đang tạo hình ảnh...' : 'Đang xử lý...');
+    const hasVideoAttachment = latestAttachments.some((a) => a.type === 'video');
+    const hasImageAttachment = latestAttachments.some((a) => a.type === 'image');
+
+    setGeneratingLabel(
+      isLikelyImage
+        ? hasImageAttachment
+          ? 'Đang chỉnh sửa hình ảnh...'
+          : 'Đang tạo hình ảnh...'
+        : hasVideoAttachment
+          ? 'Đang phân tích video...'
+          : hasImageAttachment
+            ? 'Đang phân tích hình ảnh...'
+            : 'Đang xử lý...'
+    );
     setIsGenerating(true);
 
     const controller = new AbortController();
@@ -424,13 +531,15 @@ export default function App() {
 
   const handleSend = async () => {
     const trimmed = inputText.trim();
-    if (!trimmed || isGenerating) return;
+    const attachmentsToSend = pendingAttachments;
+    if ((!trimmed && attachmentsToSend.length === 0) || isGenerating || isProcessingFiles) return;
 
     const now = Date.now();
     const userMessage: ChatMessage = {
       id: generateId(),
       role: 'user',
       content: trimmed,
+      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       createdAt: now,
     };
 
@@ -444,7 +553,7 @@ export default function App() {
     } else {
       targetSession = {
         id: generateId(),
-        title: deriveSessionTitle(trimmed),
+        title: deriveSessionTitle(trimmed, attachmentsToSend),
         createdAt: now,
         updatedAt: now,
         messages: [userMessage],
@@ -452,6 +561,7 @@ export default function App() {
     }
 
     setInputText('');
+    setPendingAttachments([]);
     setActiveSessionId(targetSession.id);
     setSessions((prev) => {
       const withoutCurrent = prev.filter((s) => s.id !== targetSession.id);
@@ -532,8 +642,14 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
-      {/* Main Workspace */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      {/* Main Workspace (supports full-window Drag & Drop for images/videos) */}
+      <div
+        className="relative flex min-w-0 flex-1 flex-col"
+        onDragEnter={handleWorkspaceDragEnter}
+        onDragOver={handleWorkspaceDragOver}
+        onDragLeave={handleWorkspaceDragLeave}
+        onDrop={handleWorkspaceDrop}
+      >
         <TopHeader
           providers={settings.providers}
           activeProviderId={settings.activeProviderId}
@@ -570,14 +686,36 @@ export default function App() {
             mode={settings.mode}
             aspectRatio={settings.aspectRatio}
             activeProviderId={settings.activeProviderId}
+            activeProviderShortName={settings.providers[settings.activeProviderId].shortName}
+            hasGeminiKey={Boolean(settings.providers.gemini.apiKey.trim())}
+            attachments={pendingAttachments}
+            isProcessingFiles={isProcessingFiles}
             isGenerating={isGenerating}
             onChange={setInputText}
             onChangeMode={handleChangeMode}
             onChangeAspectRatio={handleChangeAspectRatio}
+            onAddFiles={(files) => void handleAddFiles(files)}
+            onRemoveAttachment={handleRemoveAttachment}
+            onSwitchToGemini={handleSwitchToGemini}
             onSubmit={() => void handleSend()}
             onAbort={handleAbort}
           />
         </main>
+
+        {/* Minimalist Drag & Drop Overlay */}
+        {isDraggingFiles && (
+          <div className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center rounded-3xl border-2 border-dashed border-zinc-400 dark:border-zinc-500 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-xs">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 shadow-sm">
+              <Upload className="h-5 w-5" />
+            </div>
+            <p className="mt-3 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              Thả ảnh hoặc video để đính kèm
+            </p>
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+              Hỗ trợ PNG, JPG, WebP, GIF và MP4, WebM, MOV (tối đa 20MB)
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Image Library Modal */}

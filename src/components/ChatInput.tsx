@@ -1,7 +1,27 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Check, ChevronDown, Ratio, Square } from 'lucide-react';
-import type { ImageAspectRatio, InputMode, ProviderId } from '../types';
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  Film,
+  Loader2,
+  Plus,
+  Ratio,
+  Square,
+  X,
+} from 'lucide-react';
+import type {
+  ImageAspectRatio,
+  InputMode,
+  MessageAttachment,
+  ProviderId,
+} from '../types';
 import { ASPECT_RATIO_OPTIONS } from '../lib/providers';
+import {
+  ACCEPTED_MEDIA_ACCEPT_ATTR,
+  formatMediaDuration,
+  formatShortFileSize,
+} from '../lib/mediaUtils';
 import { checkFastImagePrefix } from '../lib/aiClient';
 
 interface ChatInputProps {
@@ -9,10 +29,17 @@ interface ChatInputProps {
   mode: InputMode;
   aspectRatio: ImageAspectRatio;
   activeProviderId: ProviderId;
+  activeProviderShortName: string;
+  hasGeminiKey: boolean;
+  attachments: MessageAttachment[];
+  isProcessingFiles: boolean;
   isGenerating: boolean;
   onChange: (value: string) => void;
   onChangeMode: (mode: InputMode) => void;
   onChangeAspectRatio: (ratio: ImageAspectRatio) => void;
+  onAddFiles: (files: File[]) => void;
+  onRemoveAttachment: (attachmentId: string) => void;
+  onSwitchToGemini: () => void;
   onSubmit: () => void;
   onAbort: () => void;
 }
@@ -28,14 +55,22 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   mode,
   aspectRatio,
   activeProviderId,
+  activeProviderShortName,
+  hasGeminiKey,
+  attachments,
+  isProcessingFiles,
   isGenerating,
   onChange,
   onChangeMode,
   onChangeAspectRatio,
+  onAddFiles,
+  onRemoveAttachment,
+  onSwitchToGemini,
   onSubmit,
   onAbort,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const ratioMenuRef = useRef<HTMLDivElement>(null);
   const [ratioMenuOpen, setRatioMenuOpen] = useState(false);
 
@@ -66,14 +101,52 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     };
   }, [ratioMenuOpen]);
 
+  const canSend =
+    (Boolean(value.trim()) || attachments.length > 0) && !isGenerating && !isProcessingFiles;
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      if (!isGenerating && value.trim()) {
+      if (canSend) {
         onSubmit();
       }
     }
   };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items || items.length === 0) return;
+
+    const pastedMedia: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (
+        item.kind === 'file' &&
+        (item.type.startsWith('image/') || item.type.startsWith('video/'))
+      ) {
+        const file = item.getAsFile();
+        if (file) pastedMedia.push(file);
+      }
+    }
+
+    if (pastedMedia.length > 0) {
+      e.preventDefault();
+      onAddFiles(pastedMedia);
+    }
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (selected.length > 0) {
+      onAddFiles(selected);
+    }
+  };
+
+  const hasAttachedImage = attachments.some((a) => a.type === 'image');
+  const hasAttachedVideo = attachments.some((a) => a.type === 'video');
+  const showGeminiVideoSwitch =
+    hasAttachedVideo && activeProviderId !== 'gemini' && hasGeminiKey && mode !== 'image';
 
   const showAspectRatio =
     mode === 'image' ||
@@ -84,26 +157,101 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     ASPECT_RATIO_OPTIONS.find((opt) => opt.id === aspectRatio) || ASPECT_RATIO_OPTIONS[0];
 
   const placeholder =
-    activeProviderId === 'fal' && mode !== 'chat'
-      ? 'Mô tả hình ảnh muốn tạo bằng Fal.ai (FLUX)...'
-      : mode === 'image'
-        ? 'Mô tả hình ảnh bạn muốn tạo...'
-        : mode === 'chat'
-          ? 'Nhập tin nhắn...'
-          : 'Nhắn tin hoặc mô tả ảnh muốn vẽ...';
-
-  const canSend = Boolean(value.trim()) && !isGenerating;
+    hasAttachedImage && (mode === 'image' || activeProviderId === 'fal')
+      ? 'Mô tả chỉnh sửa hoặc phong cách mới cho ảnh đính kèm...'
+      : activeProviderId === 'fal' && mode !== 'chat'
+        ? 'Mô tả hình ảnh muốn tạo bằng Fal.ai (FLUX)...'
+        : mode === 'image'
+          ? 'Mô tả hình ảnh bạn muốn tạo...'
+          : mode === 'chat'
+            ? 'Nhập tin nhắn...'
+            : 'Nhắn tin, dán ảnh hoặc mô tả ảnh muốn vẽ...';
 
   return (
     <div className="shrink-0 bg-gradient-to-t from-white via-white to-white/0 dark:from-zinc-900 dark:via-zinc-900 dark:to-zinc-900/0 px-3 sm:px-6 pb-4 pt-2">
       <div className="mx-auto w-full max-w-3xl">
         <div className="rounded-3xl border border-zinc-200/90 dark:border-zinc-700/80 bg-zinc-50 dark:bg-zinc-800/85 shadow-sm focus-within:border-zinc-400 dark:focus-within:border-zinc-500 transition-colors">
+          {/* Compact Horizontal Attachment Preview Strip */}
+          {(attachments.length > 0 || isProcessingFiles) && (
+            <div className="px-4 pt-3 pb-1 space-y-2">
+              <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="relative h-15 w-15 shrink-0 overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-900 group"
+                    title={att.name}
+                  >
+                    {att.type === 'image' ? (
+                      <img
+                        src={att.dataUrl}
+                        alt={att.name}
+                        className="h-full w-full object-cover block"
+                      />
+                    ) : (
+                      <div className="relative h-full w-full flex items-center justify-center bg-zinc-900 text-zinc-200">
+                        {att.posterDataUrl ? (
+                          <img
+                            src={att.posterDataUrl}
+                            alt={att.name}
+                            className="h-full w-full object-cover opacity-80 block"
+                          />
+                        ) : (
+                          <Film className="h-5 w-5 text-zinc-400" />
+                        )}
+                        <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-0.5 bg-black/75 px-1 py-0.5 text-[10px] font-mono tabular-nums text-white leading-none">
+                          <Film className="h-2.5 w-2.5 shrink-0" />
+                          <span className="truncate">
+                            {att.durationSec
+                              ? formatMediaDuration(att.durationSec)
+                              : formatShortFileSize(att.sizeBytes)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAttachment(att.id)}
+                      aria-label={`Xoá ${att.name}`}
+                      className="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded-full bg-zinc-950/85 text-white hover:bg-black transition-colors cursor-pointer shadow-xs"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+
+                {isProcessingFiles && (
+                  <div className="flex h-15 w-15 shrink-0 items-center justify-center rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 bg-zinc-100/80 dark:bg-zinc-900/60 text-zinc-500">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  </div>
+                )}
+              </div>
+
+              {/* Subtle 1-tap switch to Gemini for native video analysis */}
+              {showGeminiVideoSwitch && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                  <span>
+                    {activeProviderShortName} sẽ phân tích 4 khung hình trích từ video.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onSwitchToGemini}
+                    className="font-medium text-zinc-900 dark:text-zinc-100 underline underline-offset-2 hover:opacity-75 transition-opacity cursor-pointer whitespace-nowrap"
+                  >
+                    Chuyển sang Gemini (xem video gốc)
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
             rows={1}
             value={value}
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             placeholder={placeholder}
             aria-label="Nhập nội dung trò chuyện hoặc yêu cầu tạo ảnh"
             className="block max-h-[180px] min-h-[48px] w-full resize-none bg-transparent px-5 pt-3.5 pb-1.5 text-[15px] leading-relaxed text-zinc-900 placeholder:text-zinc-400 dark:text-zinc-100 dark:placeholder:text-zinc-500 focus:outline-none"
@@ -111,6 +259,27 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 
           <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              {/* Minimalist '+' File Attachment Button */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept={ACCEPTED_MEDIA_ACCEPT_ATTR}
+                onChange={handleFileInputChange}
+                className="hidden"
+                aria-hidden="true"
+              />
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="Đính kèm ảnh hoặc video"
+                title="Đính kèm ảnh hoặc video (hỗ trợ Ctrl+V & kéo thả)"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-zinc-200/90 dark:border-zinc-700/80 bg-white/80 dark:bg-zinc-900/70 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-zinc-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <Plus className="h-4 w-4 stroke-[2]" />
+              </button>
+
               {/* Compact Mode segmented pill */}
               <div
                 role="radiogroup"

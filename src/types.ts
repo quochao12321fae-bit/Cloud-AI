@@ -64,10 +64,24 @@ export interface DiagnosticErrorInfo {
   attempts: AttemptTraceEntry[];
 }
 
+export interface MessageAttachment {
+  id: string;
+  type: 'image' | 'video';
+  mimeType: string;
+  name: string;
+  sizeBytes: number;
+  dataUrl: string;
+  posterDataUrl?: string;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  attachments?: MessageAttachment[];
   imageDataUrl?: string;
   imagePrompt?: string;
   providerId?: ProviderId;

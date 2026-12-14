@@ -4,10 +4,12 @@ import type {
   DiagnosticErrorInfo,
   ImageAspectRatio,
   InputMode,
+  MessageAttachment,
   ProviderConfig,
   ProviderId,
 } from '../types';
 import { ASPECT_RATIO_OPTIONS } from './providers';
+import { extractVideoKeyframes, parseDataUrl } from './mediaUtils';
 import {
   applyDiscoveryToProvider,
   discoverProviderModels,
@@ -626,16 +628,49 @@ async function sendChatWithModel(
   messages: ChatMessage[],
   provider: ProviderConfig,
   modelId: string,
+  extractedVideoFramesMap?: Map<string, string[]>,
   signal?: AbortSignal
 ): Promise<string> {
-  const cleanHistory = messages.filter((m) => !m.error && (m.content.trim() || m.imagePrompt));
+  const cleanHistory = messages.filter(
+    (m) =>
+      !m.error &&
+      (m.content.trim() || m.imagePrompt || (m.attachments && m.attachments.length > 0))
+  );
 
   if (provider.id === 'gemini') {
     const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(provider.apiKey.trim())}`;
-    const contents = cleanHistory.map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content.trim() || (m.imagePrompt ? `[Đã tạo hình ảnh: ${m.imagePrompt}]` : '') }],
-    }));
+    const contents = cleanHistory.map((m) => {
+      const parts: Array<Record<string, unknown>> = [];
+
+      if (m.attachments && m.attachments.length > 0) {
+        for (const att of m.attachments) {
+          const parsed = parseDataUrl(att.dataUrl);
+          parts.push({
+            inlineData: {
+              mimeType: att.mimeType || parsed.mimeType,
+              data: parsed.base64,
+            },
+          });
+        }
+      }
+
+      const textBody =
+        m.content.trim() ||
+        (m.imagePrompt
+          ? `[Đã tạo hình ảnh: ${m.imagePrompt}]`
+          : m.attachments && m.attachments.length > 0
+            ? 'Hãy mô tả và phân tích nội dung tệp đính kèm này bằng tiếng Việt.'
+            : '');
+
+      if (textBody) {
+        parts.push({ text: textBody });
+      }
+
+      return {
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts,
+      };
+    });
 
     let response: Response;
     try {
@@ -691,12 +726,66 @@ async function sendChatWithModel(
     );
   }
 
-  // Grok / OpenAI / OpenRouter: /chat/completions
+  // Grok / OpenAI / OpenRouter / Venice: /chat/completions with multimodal content array
   const url = `${provider.baseUrl}/chat/completions`;
-  const apiMessages = cleanHistory.map((m) => ({
-    role: m.role,
-    content: m.content.trim() || (m.imagePrompt ? `[Đã tạo hình ảnh: ${m.imagePrompt}]` : ''),
-  }));
+  const apiMessages = cleanHistory.map((m) => {
+    const hasAttachments = m.role === 'user' && Boolean(m.attachments && m.attachments.length > 0);
+    if (!hasAttachments) {
+      return {
+        role: m.role,
+        content: m.content.trim() || (m.imagePrompt ? `[Đã tạo hình ảnh: ${m.imagePrompt}]` : ''),
+      };
+    }
+
+    const contentParts: Array<Record<string, unknown>> = [];
+    let extractedVideoCount = 0;
+    let totalFramesAdded = 0;
+
+    for (const att of m.attachments!) {
+      if (att.type === 'image') {
+        contentParts.push({
+          type: 'image_url',
+          image_url: { url: att.dataUrl },
+        });
+      } else if (att.type === 'video') {
+        const frames = extractedVideoFramesMap?.get(att.id) || [];
+        if (frames.length > 0) {
+          extractedVideoCount += 1;
+          totalFramesAdded += frames.length;
+          for (const frameUrl of frames) {
+            contentParts.push({
+              type: 'image_url',
+              image_url: { url: frameUrl },
+            });
+          }
+        } else if (att.posterDataUrl) {
+          extractedVideoCount += 1;
+          totalFramesAdded += 1;
+          contentParts.push({
+            type: 'image_url',
+            image_url: { url: att.posterDataUrl },
+          });
+        }
+      }
+    }
+
+    const baseText =
+      m.content.trim() || 'Hãy mô tả và phân tích chi tiết nội dung hình ảnh/video đính kèm này bằng tiếng Việt.';
+    const videoNote =
+      extractedVideoCount > 0
+        ? `\n\n[Lưu ý hệ thống: Người dùng đã đính kèm ${extractedVideoCount} video. ${totalFramesAdded} khung hình đại diện cách đều nhau đã được trích xuất tự động từ video để phân tích thị giác.]`
+        : '';
+
+    contentParts.unshift({
+      type: 'text',
+      text: `${baseText}${videoNote}`,
+    });
+
+    return {
+      role: m.role,
+      content: contentParts,
+    };
+  });
 
   let response: Response;
   try {
@@ -781,24 +870,44 @@ async function sendImageWithModel(
   provider: ProviderConfig,
   modelId: string,
   aspectRatio: ImageAspectRatio,
+  referenceImage?: MessageAttachment,
   signal?: AbortSignal
 ): Promise<{ imageDataUrl: string; caption?: string }> {
   const aspectOpt = getAspectOption(aspectRatio);
 
-  // 0A. Fal.ai (FLUX uncensored open-weight image generation)
+  // 0A. Fal.ai (FLUX uncensored open-weight text-to-image & image-to-image)
   if (provider.id === 'fal') {
-    const cleanModelPath = modelId.replace(/^\/+/, '');
-    const url = `${provider.baseUrl}/${cleanModelPath}`;
+    const rawCleanPath = modelId.replace(/^\/+/, '');
+    const isI2I = Boolean(referenceImage);
+    const effectiveFalPath = isI2I
+      ? /image-to-image|kontext|edit|redux/i.test(rawCleanPath)
+        ? rawCleanPath
+        : 'fal-ai/flux/dev/image-to-image'
+      : rawCleanPath;
+
+    const url = `${provider.baseUrl}/${effectiveFalPath}`;
     const headers = buildHeaders(provider);
-    const makeFalBody = (steps: number) => ({
-      prompt,
-      image_size: aspectOpt.falImageSize,
-      num_inference_steps: steps,
-      guidance_scale: 3.5,
-      num_images: 1,
-      enable_safety_checker: false,
-      output_format: 'png',
-    });
+    const makeFalBody = (steps: number) =>
+      isI2I && referenceImage
+        ? {
+            prompt,
+            image_url: referenceImage.dataUrl,
+            strength: 0.75,
+            num_inference_steps: steps,
+            guidance_scale: 3.5,
+            num_images: 1,
+            enable_safety_checker: false,
+            output_format: 'png',
+          }
+        : {
+            prompt,
+            image_size: aspectOpt.falImageSize,
+            num_inference_steps: steps,
+            guidance_scale: 3.5,
+            num_images: 1,
+            enable_safety_checker: false,
+            output_format: 'png',
+          };
 
     let response: Response;
     try {
@@ -1056,8 +1165,20 @@ async function sendImageWithModel(
       );
     }
 
-    // Standard Gemini image generation via :generateContent with responseModalities: ["IMAGE"]
+    // Standard Gemini image generation & image editing via :generateContent
     const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(provider.apiKey.trim())}`;
+    const geminiParts: Array<Record<string, unknown>> = [];
+    if (referenceImage) {
+      const parsedRef = parseDataUrl(referenceImage.dataUrl);
+      geminiParts.push({
+        inlineData: {
+          mimeType: referenceImage.mimeType || parsedRef.mimeType,
+          data: parsedRef.base64,
+        },
+      });
+    }
+    geminiParts.push({ text: prompt });
+
     let response: Response;
     try {
       response = await fetch(url, {
@@ -1065,8 +1186,10 @@ async function sendImageWithModel(
         headers: { 'Content-Type': 'application/json' },
         signal,
         body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseModalities: ['IMAGE'] },
+          contents: [{ parts: geminiParts }],
+          generationConfig: {
+            responseModalities: referenceImage ? ['IMAGE', 'TEXT'] : ['IMAGE'],
+          },
         }),
       });
     } catch (err) {
@@ -1125,9 +1248,15 @@ async function sendImageWithModel(
     );
   }
 
-  // 2. OpenRouter Image Generation (chat/completions modalities with fallback to /images/generations)
+  // 2. OpenRouter Image Generation & Editing (chat/completions modalities with fallback to /images/generations)
   if (provider.id === 'openrouter') {
     const chatUrl = `${provider.baseUrl}/chat/completions`;
+    const userContent = referenceImage
+      ? [
+          { type: 'text', text: prompt },
+          { type: 'image_url', image_url: { url: referenceImage.dataUrl } },
+        ]
+      : prompt;
     let response: Response;
     try {
       response = await fetch(chatUrl, {
@@ -1136,7 +1265,7 @@ async function sendImageWithModel(
         signal,
         body: JSON.stringify({
           model: modelId,
-          messages: [{ role: 'user', content: prompt }],
+          messages: [{ role: 'user', content: userContent }],
           modalities: ['image', 'text'],
         }),
       });
@@ -1199,6 +1328,44 @@ async function sendImageWithModel(
       if (!shouldFallback || response.status === 429 || response.status === 404) {
         throw new ProviderDiagnosticError(info, shouldFallback);
       }
+    }
+  }
+
+  // 3A. OpenAI Image Editing (/images/edits) when a reference image is attached
+  if (provider.id === 'openai' && referenceImage) {
+    try {
+      const refBlob = await (await fetch(referenceImage.dataUrl)).blob();
+      const formData = new FormData();
+      formData.append('model', modelId);
+      formData.append('prompt', prompt);
+      formData.append('n', '1');
+      formData.append('image', refBlob, referenceImage.name || 'reference.png');
+
+      const editRes = await fetch(`${provider.baseUrl}/images/edits`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${provider.apiKey.trim()}` },
+        signal,
+        body: formData,
+      });
+
+      if (editRes.ok) {
+        const editData = await editRes.json();
+        const editItem = Array.isArray(editData?.data) ? editData.data[0] : null;
+        if (editItem?.b64_json && typeof editItem.b64_json === 'string') {
+          const raw = editItem.b64_json;
+          return {
+            imageDataUrl: raw.startsWith('data:image/') ? raw : `data:image/png;base64,${raw}`,
+            caption: editItem.revised_prompt,
+          };
+        }
+        if (editItem?.url && typeof editItem.url === 'string') {
+          const base64DataUrl = await fetchImageUrlAsBase64(editItem.url, signal);
+          return { imageDataUrl: base64DataUrl, caption: editItem.revised_prompt };
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      // Fall through cleanly to /images/generations if model does not support /images/edits
     }
   }
 
@@ -1404,14 +1571,21 @@ export async function executeUserPrompt(params: {
     }
   }
 
+  // Identify attachments on the latest user message (for image-to-image & intent routing)
+  const lastUserMessage = [...historyWithUserMessage].reverse().find((m) => m.role === 'user');
+  const latestAttachments = lastUserMessage?.attachments || [];
+  const referenceImage = latestAttachments.find((a) => a.type === 'image');
+
   // Step 1: Determine intent (Auto / Chat / Image) + Vietnamese->English prompt translation
   let finalIntent: 'chat' | 'image' = mode === 'image' ? 'image' : 'chat';
-  let imagePrompt = userInput.trim();
+  let imagePrompt =
+    userInput.trim() ||
+    (referenceImage ? 'Enhance and creatively restyle this reference image in high quality' : '');
 
   if (effectiveProvider.imageOnly) {
-    // Fal.ai in Auto or Image mode always generates images directly
+    // Fal.ai in Auto or Image mode always generates (or edits) images directly
     finalIntent = 'image';
-    const stripped = checkFastImagePrefix(userInput).cleanedPrompt;
+    const stripped = checkFastImagePrefix(userInput).cleanedPrompt || imagePrompt;
     const translator = findConfiguredChatProvider(allProviders);
     if (translator && /[^\x00-\x7F]/.test(stripped)) {
       onStatusChange?.(`Đang dịch prompt sang tiếng Anh (${translator.shortName})...`);
@@ -1420,19 +1594,56 @@ export async function executeUserPrompt(params: {
       imagePrompt = stripped;
     }
   } else if (mode === 'auto') {
-    const isFastImg = checkFastImagePrefix(userInput).matched;
-    onStatusChange?.(isFastImg ? 'Đang chuẩn bị tạo ảnh...' : 'Đang phân tích yêu cầu...');
-    const decision = await routeAutoIntent(userInput, effectiveProvider, signal);
-    finalIntent = decision.intent;
-    if (decision.imagePrompt) imagePrompt = decision.imagePrompt;
+    const fastCheck = checkFastImagePrefix(userInput);
+    if (latestAttachments.length > 0 && !fastCheck.matched) {
+      // When user uploads media without explicit image-gen command, default to multimodal visual Q&A
+      finalIntent = 'chat';
+    } else {
+      onStatusChange?.(fastCheck.matched ? 'Đang chuẩn bị tạo ảnh...' : 'Đang phân tích yêu cầu...');
+      const decision = await routeAutoIntent(userInput, effectiveProvider, signal);
+      finalIntent = decision.intent;
+      if (decision.imagePrompt) imagePrompt = decision.imagePrompt;
+    }
   } else if (mode === 'image') {
-    onStatusChange?.('Đang chuẩn bị tạo ảnh...');
-    const stripped = checkFastImagePrefix(userInput).cleanedPrompt;
+    onStatusChange?.(referenceImage ? 'Đang chuẩn bị chỉnh sửa ảnh...' : 'Đang chuẩn bị tạo ảnh...');
+    const stripped = checkFastImagePrefix(userInput).cleanedPrompt || imagePrompt;
     imagePrompt = await translateImagePromptIfNeeded(stripped, effectiveProvider, signal);
   }
 
+  // Step 1.5: For non-Gemini chat providers, extract 4 keyframes from any attached videos once
+  const extractedVideoFramesMap = new Map<string, string[]>();
+  if (finalIntent === 'chat' && effectiveProvider.id !== 'gemini') {
+    const videoAttachments: MessageAttachment[] = [];
+    for (const msg of historyWithUserMessage) {
+      if (msg.role === 'user' && msg.attachments) {
+        for (const att of msg.attachments) {
+          if (att.type === 'video' && !extractedVideoFramesMap.has(att.id)) {
+            videoAttachments.push(att);
+          }
+        }
+      }
+    }
+    if (videoAttachments.length > 0) {
+      onStatusChange?.('Đang trích xuất 4 khung hình từ video...');
+      for (const vid of videoAttachments) {
+        if (signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const frames = await extractVideoKeyframes(vid.dataUrl, 4);
+        extractedVideoFramesMap.set(vid.id, frames);
+      }
+    }
+  }
+
   // Step 2: Resolve high-to-low tiered model queue and execute with automatic fallback
-  const modelQueue = resolveModelQueue(effectiveProvider, finalIntent);
+  let modelQueue = resolveModelQueue(effectiveProvider, finalIntent);
+  // If Gemini is editing a reference image, prioritize native :generateContent models over Imagen :predict
+  if (finalIntent === 'image' && referenceImage && effectiveProvider.id === 'gemini') {
+    const nonImagen = modelQueue.filter((m) => !m.toLowerCase().startsWith('imagen'));
+    const imagen = modelQueue.filter((m) => m.toLowerCase().startsWith('imagen'));
+    modelQueue = [...nonImagen, ...imagen];
+  }
+
   const attempts: AttemptTraceEntry[] = [];
   let lastDiagnostic: DiagnosticErrorInfo | null = null;
 
@@ -1444,7 +1655,9 @@ export async function executeUserPrompt(params: {
       isFallbackAttempt
         ? `Tự động hạ cấp sang ${modelId}...`
         : finalIntent === 'image'
-          ? `Đang tạo ảnh (${modelId})...`
+          ? referenceImage
+            ? `Đang chỉnh sửa ảnh (${modelId})...`
+            : `Đang tạo ảnh (${modelId})...`
           : `Đang trả lời (${modelId})...`
     );
 
@@ -1455,6 +1668,7 @@ export async function executeUserPrompt(params: {
           effectiveProvider,
           modelId,
           aspectRatio,
+          referenceImage,
           signal
         );
         attempts.push({
@@ -1479,6 +1693,7 @@ export async function executeUserPrompt(params: {
         historyWithUserMessage,
         effectiveProvider,
         modelId,
+        extractedVideoFramesMap,
         signal
       );
       attempts.push({

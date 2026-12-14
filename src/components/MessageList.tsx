@@ -9,6 +9,7 @@ import {
   Copy,
   CreditCard,
   Download,
+  Film,
   ImageOff,
   KeyRound,
   Maximize2,
@@ -26,6 +27,7 @@ import type {
   ChatMessage,
   DiagnosticErrorInfo,
   ErrorCategory,
+  MessageAttachment,
   ProviderConfig,
   ProviderId,
 } from '../types';
@@ -36,6 +38,7 @@ import {
   downloadImageBlob,
   shareImageFile,
 } from '../lib/imageUtils';
+import { formatMediaDuration, formatShortFileSize } from '../lib/mediaUtils';
 import type { LightboxImageData } from './ImageLightbox';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
@@ -670,11 +673,77 @@ export const MessageList: React.FC<MessageListProps> = ({
       <div className="mx-auto w-full max-w-3xl px-4 sm:px-6 pt-4 pb-10 space-y-7">
         {messages.map((msg) => {
           if (msg.role === 'user') {
+            const attachments = msg.attachments || [];
             return (
-              <div id={`msg-${msg.id}`} key={msg.id} className="flex justify-end">
-                <div className="max-w-[85%] sm:max-w-[78%] rounded-3xl bg-zinc-100 dark:bg-zinc-800 px-5 py-3 text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 whitespace-pre-wrap break-words">
-                  {msg.content}
-                </div>
+              <div
+                id={`msg-${msg.id}`}
+                key={msg.id}
+                className="flex flex-col items-end gap-2"
+              >
+                {attachments.length > 0 && (
+                  <div
+                    className={`flex flex-wrap justify-end gap-2 max-w-[85%] sm:max-w-[78%]`}
+                  >
+                    {attachments.map((att: MessageAttachment) =>
+                      att.type === 'image' ? (
+                        <button
+                          key={att.id}
+                          type="button"
+                          onClick={() =>
+                            onZoomImage({
+                              url: att.dataUrl,
+                              prompt: att.name,
+                              createdAt: msg.createdAt,
+                            })
+                          }
+                          aria-label={`Xem lớn ${att.name}`}
+                          className="group relative overflow-hidden rounded-2xl border border-zinc-200/85 dark:border-zinc-700/80 bg-zinc-100 dark:bg-zinc-900 cursor-zoom-in focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500"
+                        >
+                          <img
+                            src={att.dataUrl}
+                            alt={att.name}
+                            className={`block object-cover ${
+                              attachments.length === 1
+                                ? 'max-h-72 max-w-[280px] sm:max-w-xs'
+                                : 'h-32 w-32 sm:h-36 sm:w-36'
+                            }`}
+                          />
+                        </button>
+                      ) : (
+                        <div
+                          key={att.id}
+                          className="w-full max-w-xs sm:max-w-sm overflow-hidden rounded-2xl border border-zinc-200/85 dark:border-zinc-700/80 bg-zinc-950"
+                        >
+                          <video
+                            src={att.dataUrl}
+                            poster={att.posterDataUrl}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            className="block max-h-64 w-full bg-black object-contain"
+                          />
+                          <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px] text-zinc-300 bg-zinc-900/95">
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <Film className="h-3 w-3 shrink-0 text-zinc-400" />
+                              <span className="truncate">{att.name}</span>
+                            </span>
+                            <span className="font-mono tabular-nums text-zinc-400 shrink-0">
+                              {att.durationSec
+                                ? formatMediaDuration(att.durationSec)
+                                : formatShortFileSize(att.sizeBytes)}
+                            </span>
+                          </div>
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+
+                {msg.content.trim() && (
+                  <div className="max-w-[85%] sm:max-w-[78%] rounded-3xl bg-zinc-100 dark:bg-zinc-800 px-5 py-3 text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 whitespace-pre-wrap break-words">
+                    {msg.content}
+                  </div>
+                )}
               </div>
             );
           }
