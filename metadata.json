@@ -1,0 +1,6 @@
+{
+  "name": "Lumina AI",
+  "description": "Ứng dụng PWA trò chuyện AI và tạo ảnh tối giản, hỗ trợ đa nhà cung cấp (Gemini, Grok, OpenAI, OpenRouter) với lưu trữ cục bộ bền bỉ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

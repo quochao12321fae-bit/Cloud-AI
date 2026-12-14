@@ -1,0 +1,39 @@
+{
+  "id": "./",
+  "short_name": "Lumina AI",
+  "name": "Lumina AI - Chat & Tạo ảnh AI",
+  "description": "Ứng dụng PWA trò chuyện AI và tạo ảnh tối giản với hỗ trợ đa nhà cung cấp và lưu trữ cục bộ bền bỉ.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0d0b18",
+  "theme_color": "#131026",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

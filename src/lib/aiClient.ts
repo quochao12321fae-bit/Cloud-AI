@@ -1,0 +1,1266 @@
+import type {
+  AttemptTraceEntry,
+  ChatMessage,
+  DiagnosticErrorInfo,
+  ErrorCategory,
+  InputMode,
+  ProviderConfig,
+} from '../types';
+import {
+  applyDiscoveryToProvider,
+  discoverProviderModels,
+  type DiscoveryResult,
+  needsModelScan,
+  resolveModelQueue,
+} from './modelDiscovery';
+
+export interface RouteDecision {
+  intent: 'chat' | 'image';
+  imagePrompt?: string;
+}
+
+export interface ExecutionResult {
+  intent: 'chat' | 'image';
+  text: string;
+  imageDataUrl?: string;
+  imagePrompt?: string;
+  modelId: string;
+  fellBack: boolean;
+  fallbackFromModel?: string;
+  attemptTrace: AttemptTraceEntry[];
+}
+
+export class ProviderDiagnosticError extends Error {
+  readonly info: DiagnosticErrorInfo;
+  readonly shouldFallback: boolean;
+
+  constructor(info: DiagnosticErrorInfo, shouldFallback: boolean) {
+    super(info.title);
+    this.name = 'ProviderDiagnosticError';
+    this.info = info;
+    this.shouldFallback = shouldFallback;
+  }
+}
+
+const FAST_IMAGE_PREFIX_REGEX = /^(?:\/img|vẽ|tạo\s+ảnh|draw|imagine)(?:[\s:,-]+(.*))?$/i;
+
+const GEMINI_BLOCK_FINISH_REASONS = new Set([
+  'SAFETY',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'IMAGE_SAFETY',
+  'RECITATION',
+  'SPII',
+  'IMAGE_PROHIBITED_CONTENT',
+]);
+
+export function checkFastImagePrefix(input: string): { matched: boolean; cleanedPrompt: string } {
+  const trimmed = input.trim();
+  const match = trimmed.match(FAST_IMAGE_PREFIX_REGEX);
+  if (!match) {
+    return { matched: false, cleanedPrompt: trimmed };
+  }
+  const remainder = (match[1] || '').trim();
+  return {
+    matched: true,
+    cleanedPrompt: remainder || trimmed,
+  };
+}
+
+function buildHeaders(provider: ProviderConfig): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (provider.id !== 'gemini') {
+    headers['Authorization'] = `Bearer ${provider.apiKey.trim()}`;
+  }
+  if (provider.id === 'openrouter') {
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      headers['HTTP-Referer'] = window.location.origin;
+    }
+    headers['X-Title'] = 'Lumina AI';
+  }
+  return headers;
+}
+
+interface ParsedApiErrorBody {
+  rawMessage: string;
+  errorCode: string;
+  errorType: string;
+  errorStatus: string;
+}
+
+async function parseApiErrorBody(response: Response): Promise<ParsedApiErrorBody> {
+  try {
+    const text = await response.text();
+    try {
+      const json = JSON.parse(text);
+      const errObj = json?.error && typeof json.error === 'object' ? json.error : null;
+      const rawMessage =
+        (typeof errObj?.message === 'string' && errObj.message) ||
+        (typeof json?.message === 'string' && json.message) ||
+        (typeof json?.error === 'string' && json.error) ||
+        text;
+      const errorCode =
+        (typeof errObj?.code === 'string' || typeof errObj?.code === 'number'
+          ? String(errObj.code)
+          : '') ||
+        (typeof json?.code === 'string' ? json.code : '');
+      const errorType = typeof errObj?.type === 'string' ? errObj.type : '';
+      const errorStatus = typeof errObj?.status === 'string' ? errObj.status : '';
+      return { rawMessage: rawMessage.trim(), errorCode, errorType, errorStatus };
+    } catch {
+      return { rawMessage: text.trim(), errorCode: '', errorType: '', errorStatus: '' };
+    }
+  } catch {
+    return { rawMessage: '', errorCode: '', errorType: '', errorStatus: '' };
+  }
+}
+
+function extractGeminiSafetyCategories(payload: unknown): string[] {
+  const categories = new Set<string>();
+  const data = payload as {
+    promptFeedback?: { safetyRatings?: Array<{ category?: string; probability?: string; blocked?: boolean }> };
+    candidates?: Array<{
+      safetyRatings?: Array<{ category?: string; probability?: string; blocked?: boolean }>;
+    }>;
+  };
+
+  const ratings = [
+    ...(data?.promptFeedback?.safetyRatings || []),
+    ...(data?.candidates?.[0]?.safetyRatings || []),
+  ];
+
+  for (const r of ratings) {
+    if (
+      r?.category &&
+      (r.blocked || r.probability === 'HIGH' || r.probability === 'MEDIUM')
+    ) {
+      categories.add(r.category.replace(/^HARM_CATEGORY_/, ''));
+    }
+  }
+  return Array.from(categories);
+}
+
+function classifyHttpDiagnostic(params: {
+  status: number;
+  body: ParsedApiErrorBody;
+  provider: ProviderConfig;
+  modelId: string;
+  kind: 'chat' | 'image';
+}): { info: DiagnosticErrorInfo; shouldFallback: boolean; shortReason: string } {
+  const { status, body, provider, modelId, kind } = params;
+  const combined = `${body.errorCode} ${body.errorType} ${body.errorStatus} ${body.rawMessage}`.toLowerCase();
+
+  // 1. Safety / Content Policy Block — CRITICAL ANTI-WASTE RULE: NEVER retry or fall back!
+  if (
+    /content_policy_violation|content_filter|moderation|safety|prohibited_content|policy_violation|unsafe|nsfw|blocked.*policy|rejected.*safety|rejected.*content|inappropriate/i.test(
+      combined
+    )
+  ) {
+    return {
+      shouldFallback: false,
+      shortReason: `${status} Bị chặn kiểm duyệt`,
+      info: {
+        category: 'safety',
+        title: `Bị chặn bởi bộ lọc an toàn của ${provider.shortName}`,
+        explanation:
+          kind === 'image'
+            ? 'Prompt chứa từ khóa nhạy cảm hoặc vi phạm chính sách tạo ảnh. Hệ thống đã dừng thử lại ngay để tránh tốn credit.'
+            : 'Nội dung yêu cầu vi phạm chính sách kiểm duyệt an toàn của nhà cung cấp. Hệ thống đã dừng thử lại tự động.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: status,
+        rawMessage: body.rawMessage || `HTTP ${status} (${body.errorCode || 'content_policy_violation'})`,
+        stoppedToSaveCredits: true,
+        attempts: [],
+      },
+    };
+  }
+
+  // 2. Billing / Credits exhausted — HTTP 402 or explicit billing message
+  if (
+    status === 402 ||
+    /insufficient_credits|insufficient_balance|credit|billing|payment\s*required|add\s*funds|out\s*of\s*credits|balance\s*is\s*too\s*low/i.test(
+      combined
+    )
+  ) {
+    return {
+      shouldFallback: false,
+      shortReason: `${status} Hết số dư`,
+      info: {
+        category: 'billing',
+        title: `Hết số dư hoặc chưa bật thanh toán (${provider.shortName})`,
+        explanation:
+          'Tài khoản API đã hết credit hoặc chưa kích hoạt phương thức thanh toán. Hãy nạp thêm số dư hoặc kiểm tra mục Billing của nhà cung cấp.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: status,
+        rawMessage: body.rawMessage || `HTTP ${status} Payment / Billing Required`,
+        attempts: [],
+      },
+    };
+  }
+
+  // 3. Rate Limit / Quota Exceeded — HTTP 429 (trigger tiered fallback!)
+  if (status === 429 || /resource_exhausted|rate_limit|too_many_requests|quota/i.test(combined)) {
+    const isQuotaExhausted = /resource_exhausted|insufficient_quota|exceeded.*quota|daily.*limit|quota/i.test(
+      combined
+    );
+    return {
+      shouldFallback: true,
+      shortReason: isQuotaExhausted ? `${status} Hết quota` : `${status} Quá tải tốc độ`,
+      info: {
+        category: 'rate_limit',
+        title: isQuotaExhausted
+          ? `Hết hạn mức sử dụng trên ${provider.shortName}`
+          : `Đang quá tải tốc độ trên ${provider.shortName}`,
+        explanation: isQuotaExhausted
+          ? 'Hạn mức miễn phí hoặc hạn mức ngày (quota) cho model này đã hết. Hãy thử chuyển nhà cung cấp khác hoặc chờ hạn mức được làm mới.'
+          : 'Bạn đang gửi yêu cầu quá nhanh vượt giới hạn tốc độ (RPM/TPM). Hãy chờ vài giây rồi nhấn Thử lại.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: status,
+        rawMessage: body.rawMessage || `HTTP 429 (${body.errorStatus || 'RATE_LIMIT'})`,
+        attempts: [],
+      },
+    };
+  }
+
+  // 4. Auth / API Key Invalid or Region Restricted — HTTP 401 or key-invalid 403
+  const isInvalidKeyOrRegion =
+    status === 401 ||
+    /api[_\s-]*key.*invalid|invalid[_\s-]*api[_\s-]*key|incorrect\s*api\s*key|expired|revoked|unauthenticated|user\s*location\s*is\s*not\s*supported|region|country/i.test(
+      combined
+    );
+
+  if (isInvalidKeyOrRegion) {
+    const isRegion = /location\s*is\s*not\s*supported|region|country/i.test(combined);
+    return {
+      shouldFallback: false,
+      shortReason: isRegion ? `${status} Giới hạn vùng` : `${status} Sai API Key`,
+      info: {
+        category: 'auth',
+        title: isRegion
+          ? `Khu vực hiện tại chưa được ${provider.shortName} hỗ trợ`
+          : `Lỗi API Key hoặc quyền truy cập (${provider.shortName})`,
+        explanation: isRegion
+          ? 'Nhà cung cấp hạn chế truy cập từ khu vực địa lý hiện tại. Hãy thử đổi nhà cung cấp khác (ví dụ OpenRouter) hoặc kiểm tra kết nối.'
+          : 'API Key không chính xác, đã hết hạn hoặc bị thu hồi. Hãy mở Cài đặt & Sao lưu để kiểm tra và cập nhật lại khóa.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: status,
+        rawMessage: body.rawMessage || `HTTP ${status} Authentication Error`,
+        attempts: [],
+      },
+    };
+  }
+
+  // 5. HTTP 403 permission denied on a specific model tier -> try stepping down to lower-tier model!
+  if (status === 403) {
+    return {
+      shouldFallback: true,
+      shortReason: `403 Không có quyền model`,
+      info: {
+        category: 'auth',
+        title: `Không có quyền dùng model trên ${provider.shortName}`,
+        explanation:
+          'API Key hiện tại không được mở khóa cho cấp model này (hoặc chỉ hỗ trợ gói trả phí). Hãy quét lại danh sách model trong Cài đặt.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: status,
+        rawMessage: body.rawMessage || 'HTTP 403 Forbidden',
+        attempts: [],
+      },
+    };
+  }
+
+  // 6. Model Not Found / Unsupported Model — HTTP 404 or 400 -> automatically step down!
+  if (status === 404 || status === 400) {
+    return {
+      shouldFallback: true,
+      shortReason: status === 404 ? `404 Model không tồn tại` : `400 Model không hỗ trợ`,
+      info: {
+        category: 'model_unavailable',
+        title: `Model không khả dụng trên ${provider.shortName}`,
+        explanation:
+          'Model ID không tồn tại, chưa được mở cho khóa API này, hoặc không hỗ trợ chế độ tạo văn bản/hình ảnh đã chọn. Hãy bấm "Quét model" trong Cài đặt.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: status,
+        rawMessage: body.rawMessage || `HTTP ${status} Model Unavailable`,
+        attempts: [],
+      },
+    };
+  }
+
+  // 7. Server / Other HTTP errors
+  return {
+    shouldFallback: status >= 500,
+    shortReason: `HTTP ${status}`,
+    info: {
+      category: 'unknown',
+      title: `Máy chủ ${provider.shortName} gặp sự cố (HTTP ${status})`,
+      explanation: 'Nhà cung cấp AI đang gặp lỗi tạm thời phía máy chủ. Vui lòng thử lại sau ít phút.',
+      providerName: provider.name,
+      modelId,
+      httpStatus: status,
+      rawMessage: body.rawMessage || `HTTP ${status}`,
+      attempts: [],
+    },
+  };
+}
+
+function classifyNetworkError(
+  err: unknown,
+  provider: ProviderConfig,
+  modelId: string
+): ProviderDiagnosticError {
+  const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  return new ProviderDiagnosticError(
+    {
+      category: 'network',
+      title: isOffline ? 'Thiết bị đang ngoại tuyến' : `Lỗi kết nối mạng / CORS tới ${provider.shortName}`,
+      explanation: isOffline
+        ? 'Trình duyệt hiện không có kết nối Internet. Lịch sử cũ vẫn xem được ngoại tuyến, nhưng cần có mạng để gửi yêu cầu AI.'
+        : 'Không thể kết nối trực tiếp tới máy chủ API (có thể do mất mạng, tường lửa, VPN hoặc chính sách CORS của trình duyệt).',
+      providerName: provider.name,
+      modelId,
+      rawMessage,
+      attempts: [],
+    },
+    false
+  );
+}
+
+function inspectGeminiBlockIn200(
+  data: unknown,
+  provider: ProviderConfig,
+  modelId: string,
+  kind: 'chat' | 'image'
+): ProviderDiagnosticError | null {
+  const payload = data as {
+    promptFeedback?: { blockReason?: string; blockReasonMessage?: string };
+    candidates?: Array<{ finishReason?: string; finishMessage?: string }>;
+  };
+
+  const blockReason = payload?.promptFeedback?.blockReason;
+  const finishReason = payload?.candidates?.[0]?.finishReason;
+  const safetyCategories = extractGeminiSafetyCategories(payload);
+
+  const isPromptBlocked = Boolean(blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED');
+  const isFinishBlocked = Boolean(finishReason && GEMINI_BLOCK_FINISH_REASONS.has(finishReason));
+
+  if (!isPromptBlocked && !isFinishBlocked) {
+    return null;
+  }
+
+  const reasonCode = blockReason || finishReason || 'SAFETY';
+  const detailText =
+    payload?.promptFeedback?.blockReasonMessage ||
+    payload?.candidates?.[0]?.finishMessage ||
+    `Gemini blocked response (${reasonCode}${
+      safetyCategories.length ? `: ${safetyCategories.join(', ')}` : ''
+    })`;
+
+  return new ProviderDiagnosticError(
+    {
+      category: 'safety',
+      title: `Bị chặn bởi bộ lọc an toàn của ${provider.shortName}`,
+      explanation:
+        kind === 'image'
+          ? 'Yêu cầu tạo ảnh chứa nội dung nhạy cảm hoặc bị chính sách an toàn của Gemini chặn. Hệ thống đã dừng thử lại để tránh tốn hạn mức.'
+          : 'Yêu cầu hoặc phản hồi đã bị bộ lọc kiểm duyệt nội dung của Gemini chặn. Hãy diễn đạt lại câu hỏi trung tính hơn.',
+      providerName: provider.name,
+      modelId,
+      httpStatus: 200,
+      finishReason: finishReason || undefined,
+      blockReason: blockReason || undefined,
+      safetyCategories: safetyCategories.length > 0 ? safetyCategories : undefined,
+      rawMessage: detailText,
+      stoppedToSaveCredits: true,
+      attempts: [],
+    },
+    false // CRITICAL ANTI-WASTE RULE: NEVER retry or fall back on safety block!
+  );
+}
+
+function parseJsonObjectFromText(raw: string): Record<string, unknown> | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    const obj = JSON.parse(cleaned);
+    return obj && typeof obj === 'object' ? (obj as Record<string, unknown>) : null;
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (!match) return null;
+    try {
+      const obj = JSON.parse(match[0]);
+      return obj && typeof obj === 'object' ? (obj as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function callSingleJsonPromptWithModel(
+  systemInstruction: string,
+  userPrompt: string,
+  provider: ProviderConfig,
+  modelId: string,
+  signal?: AbortSignal
+): Promise<Record<string, unknown> | null> {
+  if (provider.id === 'gemini') {
+    const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(provider.apiKey.trim())}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const text =
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p: { text?: string }) => p.text || '')
+        .join('') || '';
+    return parseJsonObjectFromText(text);
+  }
+
+  const url = `${provider.baseUrl}/chat/completions`;
+  const headers = buildHeaders(provider);
+  const baseBody = {
+    model: modelId,
+    temperature: 0.1,
+    messages: [
+      { role: 'system', content: systemInstruction },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+
+  let res = await fetch(url, {
+    method: 'POST',
+    headers,
+    signal,
+    body: JSON.stringify({ ...baseBody, response_format: { type: 'json_object' } }),
+  });
+
+  if (!res.ok && res.status === 400) {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      signal,
+      body: JSON.stringify(baseBody),
+    });
+  }
+
+  if (!res.ok) return null;
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content;
+  if (typeof content !== 'string') return null;
+  return parseJsonObjectFromText(content);
+}
+
+async function callSingleJsonPrompt(
+  systemInstruction: string,
+  userPrompt: string,
+  provider: ProviderConfig,
+  signal?: AbortSignal
+): Promise<Record<string, unknown> | null> {
+  const chatQueue = resolveModelQueue(provider, 'chat').slice(0, 3);
+  for (const modelId of chatQueue) {
+    try {
+      const result = await callSingleJsonPromptWithModel(
+        systemInstruction,
+        userPrompt,
+        provider,
+        modelId,
+        signal
+      );
+      if (result) return result;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+  return null;
+}
+
+async function translateImagePromptIfNeeded(
+  prompt: string,
+  provider: ProviderConfig,
+  signal?: AbortSignal
+): Promise<string> {
+  const trimmed = prompt.trim();
+  if (!/[^\x00-\x7F]/.test(trimmed)) {
+    return trimmed;
+  }
+
+  const systemPrompt = `Translate the user's image description into a clear, detailed English visual prompt suitable for modern AI image generation models. Preserve all details, style, lighting, and subject.
+Reply ONLY with valid JSON: {"imagePrompt": "your detailed English prompt"}`;
+
+  try {
+    const result = await callSingleJsonPrompt(systemPrompt, trimmed, provider, signal);
+    if (result && typeof result.imagePrompt === 'string' && result.imagePrompt.trim()) {
+      return result.imagePrompt.trim();
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  return trimmed;
+}
+
+export async function routeAutoIntent(
+  userInput: string,
+  provider: ProviderConfig,
+  signal?: AbortSignal
+): Promise<RouteDecision> {
+  const fastPrefix = checkFastImagePrefix(userInput);
+  if (fastPrefix.matched) {
+    const translated = await translateImagePromptIfNeeded(
+      fastPrefix.cleanedPrompt,
+      provider,
+      signal
+    );
+    return { intent: 'image', imagePrompt: translated };
+  }
+
+  const systemPrompt = `You are a strict intent router for an AI chat and image generation app.
+Determine whether the user wants to generate/draw/create an image ("image") or have a text conversation ("chat").
+Reply ONLY with a valid JSON object matching this exact schema:
+{"intent": "chat" | "image", "imagePrompt": "detailed English visual prompt if intent is image, otherwise empty string"}
+If the user writes in Vietnamese asking to draw, paint, illustrate, or generate a picture/photo/logo/artwork, set intent to "image" and translate + enrich their request into a crisp, vivid English visual prompt in "imagePrompt". Otherwise set intent to "chat".`;
+
+  try {
+    const result = await callSingleJsonPrompt(systemPrompt, userInput, provider, signal);
+    if (result && result.intent === 'image') {
+      const englishPrompt =
+        typeof result.imagePrompt === 'string' && result.imagePrompt.trim()
+          ? result.imagePrompt.trim()
+          : userInput.trim();
+      return { intent: 'image', imagePrompt: englishPrompt };
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+  }
+
+  return { intent: 'chat' };
+}
+
+/**
+ * Single-model Chat execution with detailed diagnostic classification.
+ */
+async function sendChatWithModel(
+  messages: ChatMessage[],
+  provider: ProviderConfig,
+  modelId: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const cleanHistory = messages.filter((m) => !m.error && (m.content.trim() || m.imagePrompt));
+
+  if (provider.id === 'gemini') {
+    const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(provider.apiKey.trim())}`;
+    const contents = cleanHistory.map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content.trim() || (m.imagePrompt ? `[Đã tạo hình ảnh: ${m.imagePrompt}]` : '') }],
+    }));
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({ contents }),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      throw classifyNetworkError(err, provider, modelId);
+    }
+
+    if (!response.ok) {
+      const body = await parseApiErrorBody(response);
+      const { info, shouldFallback } = classifyHttpDiagnostic({
+        status: response.status,
+        body,
+        provider,
+        modelId,
+        kind: 'chat',
+      });
+      throw new ProviderDiagnosticError(info, shouldFallback);
+    }
+
+    const data = await response.json();
+    const blockError = inspectGeminiBlockIn200(data, provider, modelId, 'chat');
+    if (blockError) throw blockError;
+
+    const parts = data?.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      const text = parts
+        .map((p: { text?: string }) => (typeof p.text === 'string' ? p.text : ''))
+        .join('')
+        .trim();
+      if (text) return text;
+    }
+
+    throw new ProviderDiagnosticError(
+      {
+        category: 'unknown',
+        title: `Phản hồi trống từ ${provider.shortName}`,
+        explanation: 'API trả về 200 OK nhưng không có nội dung văn bản.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: 200,
+        finishReason: data?.candidates?.[0]?.finishReason,
+        rawMessage: JSON.stringify(data).slice(0, 400),
+        attempts: [],
+      },
+      true
+    );
+  }
+
+  // Grok / OpenAI / OpenRouter: /chat/completions
+  const url = `${provider.baseUrl}/chat/completions`;
+  const apiMessages = cleanHistory.map((m) => ({
+    role: m.role,
+    content: m.content.trim() || (m.imagePrompt ? `[Đã tạo hình ảnh: ${m.imagePrompt}]` : ''),
+  }));
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: buildHeaders(provider),
+      signal,
+      body: JSON.stringify({ model: modelId, messages: apiMessages }),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    throw classifyNetworkError(err, provider, modelId);
+  }
+
+  if (!response.ok) {
+    const body = await parseApiErrorBody(response);
+    const { info, shouldFallback } = classifyHttpDiagnostic({
+      status: response.status,
+      body,
+      provider,
+      modelId,
+      kind: 'chat',
+    });
+    throw new ProviderDiagnosticError(info, shouldFallback);
+  }
+
+  const data = await response.json();
+  const choice = data?.choices?.[0];
+  const finishReason = choice?.finish_reason;
+  if (finishReason === 'content_filter' || finishReason === 'safety') {
+    throw new ProviderDiagnosticError(
+      {
+        category: 'safety',
+        title: `Bị chặn bởi bộ lọc an toàn của ${provider.shortName}`,
+        explanation:
+          'Nội dung phản hồi đã bị bộ lọc kiểm duyệt của nhà cung cấp chặn. Hệ thống đã dừng thử lại tự động.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: 200,
+        finishReason,
+        rawMessage: `finish_reason: ${finishReason}`,
+        stoppedToSaveCredits: true,
+        attempts: [],
+      },
+      false
+    );
+  }
+
+  const content = choice?.message?.content;
+  if (typeof content === 'string' && content.trim()) {
+    return content.trim();
+  }
+  if (Array.isArray(content)) {
+    const joined = content
+      .map((part: { type?: string; text?: string }) => (part.type === 'text' ? part.text || '' : ''))
+      .join('')
+      .trim();
+    if (joined) return joined;
+  }
+
+  throw new ProviderDiagnosticError(
+    {
+      category: 'unknown',
+      title: `Phản hồi trống từ ${provider.shortName}`,
+      explanation: 'API không trả về nội dung văn bản hợp lệ.',
+      providerName: provider.name,
+      modelId,
+      httpStatus: 200,
+      finishReason,
+      rawMessage: JSON.stringify(data).slice(0, 400),
+      attempts: [],
+    },
+    true
+  );
+}
+
+/**
+ * Single-model Image execution with detailed diagnostic classification.
+ */
+async function sendImageWithModel(
+  prompt: string,
+  provider: ProviderConfig,
+  modelId: string,
+  signal?: AbortSignal
+): Promise<{ imageDataUrl: string; caption?: string }> {
+  // 1. Google Gemini Image Generation (supports both :generateContent & Imagen :predict)
+  if (provider.id === 'gemini') {
+    const isImagenPredict = modelId.toLowerCase().startsWith('imagen');
+
+    if (isImagenPredict) {
+      const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:predict?key=${encodeURIComponent(provider.apiKey.trim())}`;
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({
+            instances: [{ prompt }],
+            parameters: { sampleCount: 1 },
+          }),
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        throw classifyNetworkError(err, provider, modelId);
+      }
+
+      if (!response.ok) {
+        const body = await parseApiErrorBody(response);
+        const { info, shouldFallback } = classifyHttpDiagnostic({
+          status: response.status,
+          body,
+          provider,
+          modelId,
+          kind: 'image',
+        });
+        throw new ProviderDiagnosticError(info, shouldFallback);
+      }
+
+      const data = await response.json();
+      const pred = data?.predictions?.[0];
+      if (pred?.bytesBase64Encoded) {
+        const mime = pred.mimeType || 'image/png';
+        return { imageDataUrl: `data:${mime};base64,${pred.bytesBase64Encoded}` };
+      }
+      if (pred?.raiFilteredReason) {
+        throw new ProviderDiagnosticError(
+          {
+            category: 'safety',
+            title: `Bị chặn bởi bộ lọc an toàn của ${provider.shortName}`,
+            explanation:
+              'Prompt chứa nội dung nhạy cảm hoặc vi phạm chính sách tạo ảnh của Imagen. Hệ thống đã dừng thử lại để tránh tốn credit.',
+            providerName: provider.name,
+            modelId,
+            httpStatus: 200,
+            blockReason: 'IMAGE_SAFETY',
+            rawMessage: String(pred.raiFilteredReason),
+            stoppedToSaveCredits: true,
+            attempts: [],
+          },
+          false
+        );
+      }
+      throw new ProviderDiagnosticError(
+        {
+          category: 'model_unavailable',
+          title: `Không nhận được dữ liệu ảnh từ ${modelId}`,
+          explanation: 'Model Imagen không trả về dữ liệu hình ảnh.',
+          providerName: provider.name,
+          modelId,
+          httpStatus: 200,
+          rawMessage: JSON.stringify(data).slice(0, 400),
+          attempts: [],
+        },
+        true
+      );
+    }
+
+    // Standard Gemini image generation via :generateContent with responseModalities: ["IMAGE"]
+    const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(provider.apiKey.trim())}`;
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseModalities: ['IMAGE'] },
+        }),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      throw classifyNetworkError(err, provider, modelId);
+    }
+
+    if (!response.ok) {
+      const body = await parseApiErrorBody(response);
+      const { info, shouldFallback } = classifyHttpDiagnostic({
+        status: response.status,
+        body,
+        provider,
+        modelId,
+        kind: 'image',
+      });
+      throw new ProviderDiagnosticError(info, shouldFallback);
+    }
+
+    const data = await response.json();
+    const blockError = inspectGeminiBlockIn200(data, provider, modelId, 'image');
+    if (blockError) throw blockError;
+
+    const parts = data?.candidates?.[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      let captionText = '';
+      for (const part of parts) {
+        const inline = part.inlineData || part.inline_data;
+        if (inline && typeof inline.data === 'string') {
+          const mimeType = inline.mimeType || inline.mime_type || 'image/png';
+          return {
+            imageDataUrl: `data:${mimeType};base64,${inline.data}`,
+            caption: captionText || undefined,
+          };
+        }
+        if (typeof part.text === 'string') {
+          captionText += part.text;
+        }
+      }
+    }
+
+    throw new ProviderDiagnosticError(
+      {
+        category: 'model_unavailable',
+        title: `Model ${modelId} không trả về hình ảnh`,
+        explanation:
+          'Model đã phản hồi 200 OK nhưng không xuất dữ liệu ảnh (có thể model chỉ hỗ trợ văn bản hoặc từ chối yêu cầu).',
+        providerName: provider.name,
+        modelId,
+        httpStatus: 200,
+        finishReason: data?.candidates?.[0]?.finishReason,
+        rawMessage: JSON.stringify(data).slice(0, 400),
+        attempts: [],
+      },
+      true
+    );
+  }
+
+  // 2. OpenRouter Image Generation (chat/completions modalities with fallback to /images/generations)
+  if (provider.id === 'openrouter') {
+    const chatUrl = `${provider.baseUrl}/chat/completions`;
+    let response: Response;
+    try {
+      response = await fetch(chatUrl, {
+        method: 'POST',
+        headers: buildHeaders(provider),
+        signal,
+        body: JSON.stringify({
+          model: modelId,
+          messages: [{ role: 'user', content: prompt }],
+          modalities: ['image', 'text'],
+        }),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      throw classifyNetworkError(err, provider, modelId);
+    }
+
+    if (response.ok) {
+      const data = await response.json();
+      const choice = data?.choices?.[0];
+      if (choice?.finish_reason === 'content_filter' || choice?.finish_reason === 'safety') {
+        throw new ProviderDiagnosticError(
+          {
+            category: 'safety',
+            title: `Bị chặn bởi bộ lọc an toàn của ${provider.shortName}`,
+            explanation:
+              'Prompt chứa nội dung nhạy cảm hoặc vi phạm chính sách tạo ảnh. Hệ thống đã dừng thử lại để tránh tốn credit.',
+            providerName: provider.name,
+            modelId,
+            httpStatus: 200,
+            finishReason: choice.finish_reason,
+            rawMessage: `finish_reason: ${choice.finish_reason}`,
+            stoppedToSaveCredits: true,
+            attempts: [],
+          },
+          false
+        );
+      }
+
+      const message = choice?.message;
+      if (Array.isArray(message?.images) && message.images.length > 0) {
+        const firstImg = message.images[0];
+        const imgUrl = firstImg?.image_url?.url || firstImg?.url;
+        if (typeof imgUrl === 'string' && imgUrl) {
+          return {
+            imageDataUrl: imgUrl,
+            caption: typeof message.content === 'string' ? message.content.trim() : undefined,
+          };
+        }
+      }
+      if (typeof message?.content === 'string') {
+        const dataUriMatch = message.content.match(
+          /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/
+        );
+        if (dataUriMatch) return { imageDataUrl: dataUriMatch[0] };
+        const mdUrlMatch = message.content.match(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/);
+        if (mdUrlMatch) return { imageDataUrl: mdUrlMatch[1] };
+      }
+    } else {
+      const body = await parseApiErrorBody(response);
+      const { info, shouldFallback } = classifyHttpDiagnostic({
+        status: response.status,
+        body,
+        provider,
+        modelId,
+        kind: 'image',
+      });
+      // Immediately propagate non-fallback errors (safety, billing, auth)
+      if (!shouldFallback || response.status === 429 || response.status === 404) {
+        throw new ProviderDiagnosticError(info, shouldFallback);
+      }
+    }
+  }
+
+  // 3. Grok / OpenAI (and OpenRouter fallback): POST /images/generations
+  const url = `${provider.baseUrl}/images/generations`;
+  const headers = buildHeaders(provider);
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers,
+      signal,
+      body: JSON.stringify({
+        model: modelId,
+        prompt,
+        n: 1,
+        response_format: 'b64_json',
+      }),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    throw classifyNetworkError(err, provider, modelId);
+  }
+
+  if (!response.ok && response.status === 400) {
+    const body = await parseApiErrorBody(response);
+    if (/response_format|unknown parameter/i.test(body.rawMessage)) {
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers,
+          signal,
+          body: JSON.stringify({ model: modelId, prompt, n: 1 }),
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        throw classifyNetworkError(err, provider, modelId);
+      }
+    } else {
+      const { info, shouldFallback } = classifyHttpDiagnostic({
+        status: response.status,
+        body,
+        provider,
+        modelId,
+        kind: 'image',
+      });
+      throw new ProviderDiagnosticError(info, shouldFallback);
+    }
+  }
+
+  if (!response.ok) {
+    const body = await parseApiErrorBody(response);
+    const { info, shouldFallback } = classifyHttpDiagnostic({
+      status: response.status,
+      body,
+      provider,
+      modelId,
+      kind: 'image',
+    });
+    throw new ProviderDiagnosticError(info, shouldFallback);
+  }
+
+  const data = await response.json();
+  const item = Array.isArray(data?.data) ? data.data[0] : null;
+  if (item?.b64_json && typeof item.b64_json === 'string') {
+    const raw = item.b64_json;
+    return {
+      imageDataUrl: raw.startsWith('data:image/') ? raw : `data:image/png;base64,${raw}`,
+      caption: item.revised_prompt,
+    };
+  }
+  if (item?.url && typeof item.url === 'string') {
+    return { imageDataUrl: item.url, caption: item.revised_prompt };
+  }
+
+  throw new ProviderDiagnosticError(
+    {
+      category: 'unknown',
+      title: `Không nhận được dữ liệu hình ảnh từ ${provider.shortName}`,
+      explanation: 'API đã phản hồi nhưng không chứa ảnh Base64 hoặc URL hợp lệ.',
+      providerName: provider.name,
+      modelId,
+      httpStatus: 200,
+      rawMessage: JSON.stringify(data).slice(0, 400),
+      attempts: [],
+    },
+    true
+  );
+}
+
+function summarizeShortReason(info: DiagnosticErrorInfo): string {
+  const codePrefix = info.httpStatus ? `${info.httpStatus} ` : '';
+  switch (info.category) {
+    case 'safety':
+      return `${codePrefix}Bị chặn an toàn`.trim();
+    case 'rate_limit':
+      return `${codePrefix}Hết quota/429`.trim();
+    case 'billing':
+      return `${codePrefix}Hết số dư`.trim();
+    case 'auth':
+      return `${codePrefix}Lỗi quyền/Key`.trim();
+    case 'model_unavailable':
+      return `${codePrefix}Không khả dụng`.trim();
+    case 'network':
+      return 'Lỗi mạng';
+    default:
+      return `${codePrefix}Lỗi`.trim();
+  }
+}
+
+/**
+ * Orchestrates auto-discovery (if unscanned), intent routing, and automatic high-to-low tiered fallback
+ * with strict anti-waste safety stopping and full attempt tracing.
+ */
+export async function executeUserPrompt(params: {
+  userInput: string;
+  mode: InputMode;
+  historyWithUserMessage: ChatMessage[];
+  provider: ProviderConfig;
+  signal?: AbortSignal;
+  onStatusChange?: (label: string) => void;
+  onModelsDiscovered?: (discovery: DiscoveryResult) => void;
+}): Promise<ExecutionResult> {
+  const {
+    userInput,
+    mode,
+    historyWithUserMessage,
+    provider,
+    signal,
+    onStatusChange,
+    onModelsDiscovered,
+  } = params;
+
+  if (!provider.apiKey.trim()) {
+    throw new ProviderDiagnosticError(
+      {
+        category: 'auth',
+        title: `Chưa có API Key cho ${provider.name}`,
+        explanation:
+          'Vui lòng mở "Cài đặt & Sao lưu", dán API Key của bạn để hệ thống tự nhận diện nhà cung cấp và quét danh sách model khả dụng.',
+        providerName: provider.name,
+        rawMessage: 'Missing API Key',
+        attempts: [],
+      },
+      false
+    );
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new ProviderDiagnosticError(
+      {
+        category: 'network',
+        title: 'Thiết bị đang ngoại tuyến',
+        explanation:
+          'Không có kết nối Internet. Các đoạn chat và hình ảnh cũ vẫn khả dụng ngoại tuyến, vui lòng kết nối mạng để gửi yêu cầu mới.',
+        providerName: provider.name,
+        rawMessage: 'navigator.onLine === false',
+        attempts: [],
+      },
+      false
+    );
+  }
+
+  // Step 0: If key has never been scanned (or changed), run a quick model scan first
+  let effectiveProvider = provider;
+  if (needsModelScan(provider)) {
+    try {
+      onStatusChange?.('Đang quét model khả dụng...');
+      const discovery = await discoverProviderModels(provider, signal);
+      effectiveProvider = applyDiscoveryToProvider(provider, discovery);
+      onModelsDiscovered?.(discovery);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      // Non-fatal: continue gracefully using default tier fallback list
+    }
+  }
+
+  // Step 1: Determine intent (Auto / Chat / Image)
+  let finalIntent: 'chat' | 'image' = mode === 'image' ? 'image' : 'chat';
+  let imagePrompt = userInput.trim();
+
+  if (mode === 'auto') {
+    const isFastImg = checkFastImagePrefix(userInput).matched;
+    onStatusChange?.(isFastImg ? 'Đang chuẩn bị tạo ảnh...' : 'Đang phân tích yêu cầu...');
+    const decision = await routeAutoIntent(userInput, effectiveProvider, signal);
+    finalIntent = decision.intent;
+    if (decision.imagePrompt) imagePrompt = decision.imagePrompt;
+  } else if (mode === 'image') {
+    onStatusChange?.('Đang chuẩn bị tạo ảnh...');
+    const stripped = checkFastImagePrefix(userInput).cleanedPrompt;
+    imagePrompt = await translateImagePromptIfNeeded(stripped, effectiveProvider, signal);
+  }
+
+  // Step 2: Resolve high-to-low tiered model queue and execute with automatic fallback
+  const modelQueue = resolveModelQueue(effectiveProvider, finalIntent);
+  const attempts: AttemptTraceEntry[] = [];
+  let lastDiagnostic: DiagnosticErrorInfo | null = null;
+
+  for (let i = 0; i < modelQueue.length; i++) {
+    const modelId = modelQueue[i];
+    const isFallbackAttempt = i > 0;
+
+    onStatusChange?.(
+      isFallbackAttempt
+        ? `Tự động hạ cấp sang ${modelId}...`
+        : finalIntent === 'image'
+          ? `Đang tạo ảnh (${modelId})...`
+          : `Đang trả lời (${modelId})...`
+    );
+
+    try {
+      if (finalIntent === 'image') {
+        const { imageDataUrl } = await sendImageWithModel(
+          imagePrompt,
+          effectiveProvider,
+          modelId,
+          signal
+        );
+        attempts.push({
+          modelId,
+          outcome: 'success',
+          shortReason: 'Thành công',
+        });
+        return {
+          intent: 'image',
+          text: '',
+          imageDataUrl,
+          imagePrompt,
+          modelId,
+          fellBack: isFallbackAttempt,
+          fallbackFromModel: isFallbackAttempt ? modelQueue[0] : undefined,
+          attemptTrace: attempts,
+        };
+      }
+
+      const replyText = await sendChatWithModel(
+        historyWithUserMessage,
+        effectiveProvider,
+        modelId,
+        signal
+      );
+      attempts.push({
+        modelId,
+        outcome: 'success',
+        shortReason: 'Thành công',
+      });
+      return {
+        intent: 'chat',
+        text: replyText,
+        modelId,
+        fellBack: isFallbackAttempt,
+        fallbackFromModel: isFallbackAttempt ? modelQueue[0] : undefined,
+        attemptTrace: attempts,
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+
+      if (err instanceof ProviderDiagnosticError) {
+        attempts.push({
+          modelId,
+          outcome: 'error',
+          httpStatus: err.info.httpStatus,
+          shortReason: summarizeShortReason(err.info),
+          category: err.info.category,
+        });
+
+        lastDiagnostic = {
+          ...err.info,
+          attempts: [...attempts],
+        };
+
+        // CRITICAL ANTI-WASTE RULE: Stop immediately on safety/moderation, billing, auth, or network errors!
+        if (!err.shouldFallback) {
+          throw new ProviderDiagnosticError(lastDiagnostic, false);
+        }
+        // Otherwise continue stepping down to the next lower-tier model!
+      } else {
+        const raw = err instanceof Error ? err.message : String(err);
+        attempts.push({
+          modelId,
+          outcome: 'error',
+          shortReason: 'Lỗi không xác định',
+          category: 'unknown',
+        });
+        lastDiagnostic = {
+          category: 'unknown',
+          title: `Không thể hoàn tất yêu cầu (${effectiveProvider.shortName})`,
+          explanation: 'Đã xảy ra lỗi không xác định trong quá trình gọi API.',
+          providerName: effectiveProvider.name,
+          modelId,
+          rawMessage: raw,
+          attempts: [...attempts],
+        };
+      }
+    }
+  }
+
+  // All models in the tiered queue failed
+  if (lastDiagnostic) {
+    throw new ProviderDiagnosticError(
+      {
+        ...lastDiagnostic,
+        explanation:
+          attempts.length > 1
+            ? `${lastDiagnostic.explanation} Đã thử lần lượt ${attempts.length} model từ cao xuống thấp nhưng đều thất bại.`
+            : lastDiagnostic.explanation,
+        attempts: [...attempts],
+      },
+      false
+    );
+  }
+
+  throw new ProviderDiagnosticError(
+    {
+      category: 'model_unavailable',
+      title: `Không tìm thấy model khả dụng cho ${effectiveProvider.shortName}`,
+      explanation: 'Hãy mở Cài đặt & Sao lưu và nhấn "Quét model" để cập nhật danh sách model của khóa API.',
+      providerName: effectiveProvider.name,
+      rawMessage: 'Empty model queue',
+      attempts,
+    },
+    false
+  );
+}

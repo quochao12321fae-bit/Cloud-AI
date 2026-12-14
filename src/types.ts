@@ -1,0 +1,109 @@
+export type ProviderId = 'gemini' | 'grok' | 'openrouter' | 'openai';
+
+export type InputMode = 'auto' | 'chat' | 'image';
+
+export type ThemeMode = 'light' | 'dark';
+
+export interface DiscoveredModelEntry {
+  id: string;
+  enabled: boolean;
+  tierScore: number;
+}
+
+export interface ProviderConfig {
+  id: ProviderId;
+  name: string;
+  shortName: string;
+  baseUrl: string;
+  keyPrefixHint: string;
+  apiKey: string;
+  chatModel: string;
+  imageModel: string;
+  defaultChatModel: string;
+  defaultImageModel: string;
+  discoveredChatModels?: DiscoveredModelEntry[];
+  discoveredImageModels?: DiscoveredModelEntry[];
+  preferredChatModel?: string;
+  preferredImageModel?: string;
+  lastScannedAt?: number;
+  scannedKeyFingerprint?: string;
+}
+
+export type ErrorCategory =
+  | 'safety'
+  | 'rate_limit'
+  | 'billing'
+  | 'auth'
+  | 'model_unavailable'
+  | 'network'
+  | 'unknown';
+
+export interface AttemptTraceEntry {
+  modelId: string;
+  outcome: 'success' | 'error';
+  httpStatus?: number;
+  shortReason: string;
+  category?: ErrorCategory;
+}
+
+export interface DiagnosticErrorInfo {
+  category: ErrorCategory;
+  title: string;
+  explanation: string;
+  providerName: string;
+  modelId?: string;
+  httpStatus?: number;
+  finishReason?: string;
+  blockReason?: string;
+  safetyCategories?: string[];
+  rawMessage: string;
+  stoppedToSaveCredits?: boolean;
+  attempts: AttemptTraceEntry[];
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  imageDataUrl?: string;
+  imagePrompt?: string;
+  providerId?: ProviderId;
+  modelId?: string;
+  fellBack?: boolean;
+  fallbackFromModel?: string;
+  attemptTrace?: AttemptTraceEntry[];
+  error?: boolean;
+  errorInfo?: DiagnosticErrorInfo;
+  createdAt: number;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  pinned?: boolean;
+  pinnedAt?: number;
+  messages: ChatMessage[];
+}
+
+export interface AppSettings {
+  providers: Record<ProviderId, ProviderConfig>;
+  activeProviderId: ProviderId;
+  theme: ThemeMode;
+  mode: InputMode;
+}
+
+export interface BackupPayload {
+  version: 1;
+  app: 'lumina-ai';
+  exportedAt: number;
+  settings: AppSettings;
+  sessions: ChatSession[];
+}
+
+export interface StorageStatus {
+  persisted: boolean | null;
+  usageBytes: number | null;
+  quotaBytes: number | null;
+}
