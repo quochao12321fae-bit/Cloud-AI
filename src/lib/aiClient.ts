@@ -157,8 +157,35 @@ async function parseApiErrorBody(response: Response): Promise<ParsedApiErrorBody
     try {
       const json = JSON.parse(text);
       const errObj = json?.error && typeof json.error === 'object' ? json.error : null;
+
+      // Support FastAPI / Pydantic / Fal.ai error shape: { detail: string | Array<{ msg, type, loc }> }
+      let detailMessage = '';
+      let detailCode = '';
+      if (typeof json?.detail === 'string') {
+        detailMessage = json.detail;
+      } else if (Array.isArray(json?.detail) && json.detail.length > 0) {
+        detailMessage = json.detail
+          .map((item: { msg?: string; type?: string; loc?: unknown[] }) => {
+            const loc = Array.isArray(item?.loc) ? `${item.loc.join('.')}: ` : '';
+            const typePrefix = item?.type ? `[${item.type}] ` : '';
+            return `${typePrefix}${loc}${item?.msg || JSON.stringify(item)}`;
+          })
+          .join(' | ');
+        const firstType = json.detail[0]?.type;
+        if (typeof firstType === 'string') detailCode = firstType;
+      } else if (json?.detail && typeof json.detail === 'object') {
+        detailMessage =
+          typeof json.detail.message === 'string'
+            ? json.detail.message
+            : typeof json.detail.msg === 'string'
+              ? json.detail.msg
+              : JSON.stringify(json.detail);
+        if (typeof json.detail.type === 'string') detailCode = json.detail.type;
+      }
+
       const rawMessage =
         (typeof errObj?.message === 'string' && errObj.message) ||
+        detailMessage ||
         (typeof json?.message === 'string' && json.message) ||
         (typeof json?.error === 'string' && json.error) ||
         text;
@@ -166,8 +193,10 @@ async function parseApiErrorBody(response: Response): Promise<ParsedApiErrorBody
         (typeof errObj?.code === 'string' || typeof errObj?.code === 'number'
           ? String(errObj.code)
           : '') ||
+        detailCode ||
         (typeof json?.code === 'string' ? json.code : '');
-      const errorType = typeof errObj?.type === 'string' ? errObj.type : '';
+      const errorType =
+        (typeof errObj?.type === 'string' ? errObj.type : '') || detailCode;
       const errorStatus = typeof errObj?.status === 'string' ? errObj.status : '';
       return { rawMessage: rawMessage.trim(), errorCode, errorType, errorStatus };
     } catch {
@@ -208,14 +237,15 @@ function classifyHttpDiagnostic(params: {
   body: ParsedApiErrorBody;
   provider: ProviderConfig;
   modelId: string;
+  endpointUrl?: string;
   kind: 'chat' | 'image';
 }): { info: DiagnosticErrorInfo; shouldFallback: boolean; shortReason: string } {
-  const { status, body, provider, modelId, kind } = params;
+  const { status, body, provider, modelId, endpointUrl, kind } = params;
   const combined = `${body.errorCode} ${body.errorType} ${body.errorStatus} ${body.rawMessage}`.toLowerCase();
 
   // 1. Safety / Content Policy Block — CRITICAL ANTI-WASTE RULE: NEVER retry or fall back!
   if (
-    /content_policy_violation|content_filter|moderation|safety|prohibited_content|policy_violation|unsafe|nsfw|blocked.*policy|rejected.*safety|rejected.*content|inappropriate/i.test(
+    /content_policy_violation|content_filter|content_checker|moderation|safety|prohibited_content|policy_violation|unsafe|nsfw|has_nsfw_concepts|blocked.*policy|rejected.*safety|rejected.*content|inappropriate/i.test(
       combined
     )
   ) {
@@ -231,7 +261,9 @@ function classifyHttpDiagnostic(params: {
             : 'Nội dung yêu cầu vi phạm chính sách kiểm duyệt an toàn của nhà cung cấp. Hệ thống đã dừng thử lại tự động.',
         providerName: provider.name,
         modelId,
+        endpointUrl,
         httpStatus: status,
+        blockReason: body.errorCode || body.errorType || 'content_policy_violation',
         rawMessage: body.rawMessage || `HTTP ${status} (${body.errorCode || 'content_policy_violation'})`,
         stoppedToSaveCredits: true,
         attempts: [],
@@ -900,17 +932,22 @@ async function sendImageWithModel(
   aspectRatio: ImageAspectRatio,
   referenceImage?: MessageAttachment,
   signal?: AbortSignal
-): Promise<{ imageDataUrl: string; caption?: string }> {
+): Promise<{ imageDataUrl: string; caption?: string; effectiveModelId?: string }> {
   const aspectOpt = getAspectOption(aspectRatio);
 
-  // 0A. Fal.ai (FLUX uncensored open-weight text-to-image & image-to-image)
+  // 0A. Fal.ai (FLUX Text-to-Image, Image-to-Image, and LoRA endpoints)
   if (provider.id === 'fal') {
-    const rawCleanPath = modelId.replace(/^\/+/, '');
+    const rawCleanPath = modelId.replace(/^\/+/, '').trim();
     const isI2I = Boolean(referenceImage);
+    const isLoraEndpoint = /lora/i.test(rawCleanPath);
+
+    // Resolve exact Fal.ai endpoint path for Text-to-Image, Image-to-Image, or LoRA
     const effectiveFalPath = isI2I
       ? /image-to-image|kontext|edit|redux/i.test(rawCleanPath)
         ? rawCleanPath
-        : 'fal-ai/flux/dev/image-to-image'
+        : isLoraEndpoint
+          ? `${rawCleanPath.replace(/\/+$/, '')}/image-to-image`
+          : 'fal-ai/flux/dev/image-to-image'
       : rawCleanPath;
 
     const url = `${provider.baseUrl}/${effectiveFalPath}`;
@@ -918,42 +955,43 @@ async function sendImageWithModel(
     const defaultSteps = /schnell/i.test(effectiveFalPath) ? 4 : 28;
     const isMinimalFalSchema = /flux-pro|kontext|ultra/i.test(effectiveFalPath);
 
-    const makeFalBody = (steps: number, minimal = false) => {
-      if (isI2I && referenceImage) {
-        return minimal
-          ? {
-              prompt,
-              image_url: referenceImage.dataUrl,
-              enable_safety_checker: false,
-              output_format: 'png',
-            }
-          : {
-              prompt,
-              image_url: referenceImage.dataUrl,
-              strength: 0.75,
-              num_inference_steps: steps,
-              guidance_scale: 3.5,
-              num_images: 1,
-              enable_safety_checker: false,
-              output_format: 'png',
-            };
-      }
-      return minimal
-        ? {
-            prompt,
-            image_size: aspectOpt.falImageSize,
-            enable_safety_checker: false,
-            output_format: 'png',
-          }
-        : {
-            prompt,
-            image_size: aspectOpt.falImageSize,
-            num_inference_steps: steps,
-            guidance_scale: 3.5,
-            num_images: 1,
-            enable_safety_checker: false,
-            output_format: 'png',
-          };
+    // Guaranteed strict boolean `enable_safety_checker: false` on EVERY Fal.ai request (T2I, I2I, LoRA)
+    const buildFalRequestBody = (steps: number, minimal = false): Record<string, unknown> => {
+      const payload: Record<string, unknown> =
+        isI2I && referenceImage
+          ? minimal
+            ? {
+                prompt,
+                image_url: referenceImage.dataUrl,
+                output_format: 'png',
+              }
+            : {
+                prompt,
+                image_url: referenceImage.dataUrl,
+                strength: 0.75,
+                num_inference_steps: steps,
+                guidance_scale: 3.5,
+                num_images: 1,
+                output_format: 'png',
+              }
+          : minimal
+            ? {
+                prompt,
+                image_size: aspectOpt.falImageSize,
+                output_format: 'png',
+              }
+            : {
+                prompt,
+                image_size: aspectOpt.falImageSize,
+                num_inference_steps: steps,
+                guidance_scale: 3.5,
+                num_images: 1,
+                output_format: 'png',
+              };
+
+      // Always explicitly enforce strict boolean `false`
+      payload.enable_safety_checker = false;
+      return payload;
     };
 
     let response: Response;
@@ -962,48 +1000,72 @@ async function sendImageWithModel(
         method: 'POST',
         headers,
         signal,
-        body: JSON.stringify(makeFalBody(defaultSteps, isMinimalFalSchema)),
+        body: JSON.stringify(buildFalRequestBody(defaultSteps, isMinimalFalSchema)),
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      throw classifyNetworkError(err, provider, modelId);
+      throw classifyNetworkError(err, provider, effectiveFalPath);
     }
 
-    // Retry cleanly on schema parameter mismatch (e.g. step cap or extra fields on flux-pro/kontext)
+    // Retry cleanly on schema parameter mismatch (e.g. step cap or extra fields on flux-pro/kontext/lora)
     if (!response.ok && (response.status === 422 || response.status === 400)) {
       const body = await parseApiErrorBody(response);
+      const isPolicyOrSafety =
+        /content_policy_violation|content_checker|nsfw|safety|moderation|prohibited/i.test(
+          `${body.errorCode} ${body.errorType} ${body.rawMessage}`
+        );
+
+      if (isPolicyOrSafety) {
+        const { info, shouldFallback } = classifyHttpDiagnostic({
+          status: response.status,
+          body,
+          provider,
+          modelId: effectiveFalPath,
+          endpointUrl: url,
+          kind: 'image',
+        });
+        throw new ProviderDiagnosticError(info, shouldFallback);
+      }
+
       if (/num_inference_steps|less_than_equal|max.*step/i.test(body.rawMessage)) {
         try {
           response = await fetch(url, {
             method: 'POST',
             headers,
             signal,
-            body: JSON.stringify(makeFalBody(4, false)),
+            body: JSON.stringify(buildFalRequestBody(4, false)),
           });
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          throw classifyNetworkError(err, provider, modelId);
+          throw classifyNetworkError(err, provider, effectiveFalPath);
         }
-      } else if (!isMinimalFalSchema && /extra_forbidden|unexpected|validation|guidance_scale|strength|image_size/i.test(body.rawMessage)) {
+      } else if (
+        !isMinimalFalSchema &&
+        /extra_forbidden|unexpected|validation|guidance_scale|strength|image_size/i.test(
+          body.rawMessage
+        )
+      ) {
         try {
           response = await fetch(url, {
             method: 'POST',
             headers,
             signal,
-            body: JSON.stringify(makeFalBody(defaultSteps, true)),
+            body: JSON.stringify(buildFalRequestBody(defaultSteps, true)),
           });
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          throw classifyNetworkError(err, provider, modelId);
+          throw classifyNetworkError(err, provider, effectiveFalPath);
         }
       } else {
         const { info, shouldFallback } = classifyHttpDiagnostic({
           status: response.status,
           body,
           provider,
-          modelId,
+          modelId: effectiveFalPath,
+          endpointUrl: url,
           kind: 'image',
         });
+        info.endpointUrl = url;
         throw new ProviderDiagnosticError(info, shouldFallback);
       }
     }
@@ -1014,27 +1076,56 @@ async function sendImageWithModel(
         status: response.status,
         body,
         provider,
-        modelId,
+        modelId: effectiveFalPath,
+        endpointUrl: url,
         kind: 'image',
       });
+      info.endpointUrl = url;
       throw new ProviderDiagnosticError(info, shouldFallback);
     }
 
     const data = await response.json();
+
+    // Explicitly detect Fal.ai `has_nsfw_concepts` flag in HTTP 200 JSON responses
+    const nsfwFlags = Array.isArray(data?.has_nsfw_concepts)
+      ? data.has_nsfw_concepts
+      : typeof data?.has_nsfw_concepts === 'boolean'
+        ? [data.has_nsfw_concepts]
+        : [];
+    if (nsfwFlags.some(Boolean)) {
+      throw new ProviderDiagnosticError(
+        {
+          category: 'safety',
+          title: `Fal.ai gắn cờ kiểm duyệt (has_nsfw_concepts)`,
+          explanation: `Endpoint "${effectiveFalPath}" trả về has_nsfw_concepts: ${JSON.stringify(data.has_nsfw_concepts)} dù đã gửi "enable_safety_checker": false. Một số model thương mại (như flux-pro) vẫn bật bộ lọc bắt buộc ở phía máy chủ — hãy chuyển sang "fal-ai/flux/dev", "fal-ai/flux/schnell" hoặc "fal-ai/flux-lora".`,
+          providerName: provider.name,
+          modelId: effectiveFalPath,
+          endpointUrl: url,
+          httpStatus: 200,
+          blockReason: `has_nsfw_concepts: ${JSON.stringify(data.has_nsfw_concepts)}`,
+          rawMessage: `Endpoint: ${url}\nhas_nsfw_concepts: ${JSON.stringify(data.has_nsfw_concepts)}\nRequest sent: enable_safety_checker: false`,
+          stoppedToSaveCredits: true,
+          attempts: [],
+        },
+        false
+      );
+    }
+
     const firstImage = Array.isArray(data?.images) ? data.images[0] : data?.image;
     const rawUrl = typeof firstImage?.url === 'string' ? firstImage.url : '';
     if (rawUrl) {
       const base64DataUrl = await fetchImageUrlAsBase64(rawUrl, signal);
-      return { imageDataUrl: base64DataUrl };
+      return { imageDataUrl: base64DataUrl, effectiveModelId: effectiveFalPath };
     }
 
     throw new ProviderDiagnosticError(
       {
         category: 'unknown',
         title: `Không nhận được ảnh từ ${provider.shortName}`,
-        explanation: 'API Fal.ai đã phản hồi nhưng không chứa đường dẫn hình ảnh hợp lệ.',
+        explanation: `API Fal.ai (${effectiveFalPath}) đã phản hồi nhưng không chứa đường dẫn hình ảnh hợp lệ.`,
         providerName: provider.name,
-        modelId,
+        modelId: effectiveFalPath,
+        endpointUrl: url,
         httpStatus: 200,
         rawMessage: JSON.stringify(data).slice(0, 400),
         attempts: [],
@@ -1801,7 +1892,7 @@ export async function executeUserPrompt(params: {
 
     try {
       if (finalIntent === 'image') {
-        const { imageDataUrl } = await sendImageWithModel(
+        const { imageDataUrl, effectiveModelId } = await sendImageWithModel(
           imagePrompt,
           effectiveProvider,
           modelId,
@@ -1809,8 +1900,9 @@ export async function executeUserPrompt(params: {
           referenceImage,
           signal
         );
+        const resolvedModelId = effectiveModelId || modelId;
         attempts.push({
-          modelId,
+          modelId: resolvedModelId,
           outcome: 'success',
           shortReason: 'Thành công',
         });
@@ -1819,7 +1911,7 @@ export async function executeUserPrompt(params: {
           text: '',
           imageDataUrl,
           imagePrompt,
-          modelId,
+          modelId: resolvedModelId,
           effectiveProviderId: effectiveProvider.id,
           fellBack: isFallbackAttempt,
           fallbackFromModel: isFallbackAttempt ? modelQueue[0] : undefined,
@@ -1853,7 +1945,7 @@ export async function executeUserPrompt(params: {
 
       if (err instanceof ProviderDiagnosticError) {
         attempts.push({
-          modelId,
+          modelId: err.info.modelId || modelId,
           outcome: 'error',
           httpStatus: err.info.httpStatus,
           shortReason: summarizeShortReason(err.info),

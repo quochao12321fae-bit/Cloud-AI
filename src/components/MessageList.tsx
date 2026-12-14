@@ -458,6 +458,31 @@ const DiagnosticErrorCard: React.FC<{
           <p className="text-xs sm:text-[13px] leading-relaxed text-zinc-700 dark:text-zinc-300">
             {info.explanation}
           </p>
+
+          {(info.modelId || info.endpointUrl || info.category === 'safety') && (
+            <div className="mt-2 rounded-xl border border-black/10 dark:border-white/10 bg-white/75 dark:bg-zinc-950/60 px-3 py-2 text-[11px] font-mono text-zinc-700 dark:text-zinc-300 space-y-1 break-words">
+              {info.modelId && (
+                <div>
+                  <span className="text-zinc-400 dark:text-zinc-500">Model ID: </span>
+                  <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                    {info.modelId}
+                  </span>
+                </div>
+              )}
+              {info.endpointUrl && (
+                <div>
+                  <span className="text-zinc-400 dark:text-zinc-500">Endpoint: </span>
+                  <span>{info.endpointUrl}</span>
+                </div>
+              )}
+              {info.rawMessage && (
+                <div className="whitespace-pre-wrap text-zinc-600 dark:text-zinc-400">
+                  <span className="text-zinc-400 dark:text-zinc-500">Chi tiết lỗi: </span>
+                  <span>{info.rawMessage}</span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -523,6 +548,12 @@ const DiagnosticErrorCard: React.FC<{
               <div>
                 <span className="text-zinc-400 dark:text-zinc-500">Model: </span>
                 <span>{info.modelId}</span>
+              </div>
+            )}
+            {info.endpointUrl && (
+              <div className="sm:col-span-2">
+                <span className="text-zinc-400 dark:text-zinc-500">Endpoint URL: </span>
+                <span>{info.endpointUrl}</span>
               </div>
             )}
             {info.httpStatus !== undefined && (

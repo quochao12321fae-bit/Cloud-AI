@@ -55,6 +55,7 @@ export interface DiagnosticErrorInfo {
   explanation: string;
   providerName: string;
   modelId?: string;
+  endpointUrl?: string;
   httpStatus?: number;
   finishReason?: string;
   blockReason?: string;

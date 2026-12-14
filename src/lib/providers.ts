@@ -31,7 +31,7 @@ export const ASPECT_RATIO_OPTIONS: Array<{
 ];
 
 export const PROVIDER_IMAGE_PRESETS: Partial<Record<ProviderId, string[]>> = {
-  fal: ['fal-ai/flux/dev', 'fal-ai/flux/schnell', 'fal-ai/flux-pro/v1.1'],
+  fal: ['fal-ai/flux/dev', 'fal-ai/flux/schnell', 'fal-ai/flux-lora', 'fal-ai/flux-pro/v1.1'],
   venice: ['flux-dev', 'fluently-xl'],
 };
 
