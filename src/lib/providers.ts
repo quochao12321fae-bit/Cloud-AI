@@ -163,6 +163,18 @@ export function createDefaultProviders(): Record<ProviderId, ProviderConfig> {
   };
 }
 
+export const DEFAULT_FAL_STRENGTH = 0.65;
+export const MIN_FAL_STRENGTH = 0.35;
+export const MAX_FAL_STRENGTH = 0.85;
+
+export function clampFalStrength(value?: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_FAL_STRENGTH;
+  }
+  const clamped = Math.min(MAX_FAL_STRENGTH, Math.max(MIN_FAL_STRENGTH, value));
+  return Math.round(clamped * 100) / 100;
+}
+
 export function createDefaultSettings(): AppSettings {
   let theme: 'light' | 'dark' = 'light';
   if (typeof window !== 'undefined') {
@@ -179,6 +191,7 @@ export function createDefaultSettings(): AppSettings {
     theme,
     mode: 'auto',
     aspectRatio: '1:1',
+    falStrength: DEFAULT_FAL_STRENGTH,
   };
 }
 
@@ -317,11 +330,14 @@ export function mergeWithDefaultSettings(partial?: Partial<AppSettings> | null):
       ? partial.aspectRatio
       : defaults.aspectRatio;
 
+  const falStrength = clampFalStrength(partial.falStrength);
+
   return {
     providers: mergedProviders,
     activeProviderId,
     theme,
     mode,
     aspectRatio,
+    falStrength,
   };
 }

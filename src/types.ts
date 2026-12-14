@@ -85,6 +85,10 @@ export interface ChatMessage {
   attachments?: MessageAttachment[];
   imageDataUrl?: string;
   imagePrompt?: string;
+  imageEndpoint?: string;
+  imageStrength?: number;
+  imageSizeLabel?: string;
+  promptTranslatedBy?: string;
   providerId?: ProviderId;
   modelId?: string;
   fellBack?: boolean;
@@ -111,6 +115,7 @@ export interface AppSettings {
   theme: ThemeMode;
   mode: InputMode;
   aspectRatio: ImageAspectRatio;
+  falStrength?: number;
 }
 
 export interface BackupPayload {

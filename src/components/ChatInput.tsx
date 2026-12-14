@@ -28,6 +28,7 @@ interface ChatInputProps {
   value: string;
   mode: InputMode;
   aspectRatio: ImageAspectRatio;
+  falStrength: number;
   activeProviderId: ProviderId;
   activeProviderShortName: string;
   hasGeminiKey: boolean;
@@ -37,6 +38,7 @@ interface ChatInputProps {
   onChange: (value: string) => void;
   onChangeMode: (mode: InputMode) => void;
   onChangeAspectRatio: (ratio: ImageAspectRatio) => void;
+  onChangeFalStrength: (strength: number) => void;
   onAddFiles: (files: File[]) => void;
   onRemoveAttachment: (attachmentId: string) => void;
   onSwitchToGemini: () => void;
@@ -54,6 +56,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   value,
   mode,
   aspectRatio,
+  falStrength,
   activeProviderId,
   activeProviderShortName,
   hasGeminiKey,
@@ -63,6 +66,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   onChange,
   onChangeMode,
   onChangeAspectRatio,
+  onChangeFalStrength,
   onAddFiles,
   onRemoveAttachment,
   onSwitchToGemini,
@@ -145,13 +149,15 @@ export const ChatInput: React.FC<ChatInputProps> = ({
 
   const hasAttachedImage = attachments.some((a) => a.type === 'image');
   const hasAttachedVideo = attachments.some((a) => a.type === 'video');
+  const isFalI2I = activeProviderId === 'fal' && hasAttachedImage;
   const showGeminiVideoSwitch =
     hasAttachedVideo && activeProviderId !== 'gemini' && hasGeminiKey && mode !== 'image';
 
   const showAspectRatio =
-    mode === 'image' ||
-    (activeProviderId === 'fal' && mode !== 'chat') ||
-    (mode === 'auto' && checkFastImagePrefix(value).matched);
+    !isFalI2I &&
+    (mode === 'image' ||
+      (activeProviderId === 'fal' && mode !== 'chat') ||
+      (mode === 'auto' && checkFastImagePrefix(value).matched));
 
   const activeRatioObj =
     ASPECT_RATIO_OPTIONS.find((opt) => opt.id === aspectRatio) || ASPECT_RATIO_OPTIONS[0];
@@ -306,6 +312,35 @@ export const ChatInput: React.FC<ChatInputProps> = ({
                   );
                 })}
               </div>
+
+              {/* Compact Fal.ai Image-to-Image strength control (0.35 - 0.85, default 0.65) */}
+              {isFalI2I && (
+                <div
+                  className="inline-flex h-7 items-center gap-2 rounded-full border border-zinc-200/90 dark:border-zinc-700 bg-white dark:bg-zinc-900/80 px-2.5 text-[11px] text-zinc-700 dark:text-zinc-300"
+                  title="Độ mạnh chỉnh sửa Image-to-Image (0.35 giữ ảnh gốc nhiều hơn, 0.85 biến đổi mạnh hơn). Tỷ lệ khung hình tự khớp theo ảnh gốc."
+                >
+                  <span className="font-medium whitespace-nowrap">I2I</span>
+                  <span className="text-zinc-300 dark:text-zinc-700" aria-hidden="true">
+                    ·
+                  </span>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <span className="text-zinc-500 dark:text-zinc-400">Strength</span>
+                    <input
+                      type="range"
+                      min={0.35}
+                      max={0.85}
+                      step={0.05}
+                      value={falStrength}
+                      onChange={(e) => onChangeFalStrength(parseFloat(e.target.value))}
+                      aria-label="Mức độ biến đổi ảnh (Strength)"
+                      className="h-1 w-14 sm:w-16 accent-zinc-900 dark:accent-zinc-100 cursor-pointer"
+                    />
+                    <span className="font-mono tabular-nums font-medium text-zinc-900 dark:text-zinc-100 w-7 text-right">
+                      {falStrength.toFixed(2)}
+                    </span>
+                  </label>
+                </div>
+              )}
 
               {/* Compact Aspect Ratio selector when generating images */}
               {showAspectRatio && (

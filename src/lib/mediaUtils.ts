@@ -74,6 +74,84 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+export async function getImageDimensionsFromDataUrl(
+  dataUrl: string
+): Promise<{ width: number; height: number } | null> {
+  if (!dataUrl || typeof Image === 'undefined') return null;
+  try {
+    const img = await loadHtmlImage(dataUrl);
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (width > 0 && height > 0) {
+      return { width, height };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Computes FLUX-compatible { width, height } (multiples of 32, ~1MP) that strictly
+ * preserves the uploaded reference image's aspect ratio so subjects are never stretched or cropped.
+ */
+export function computeFalImageSizeForAspect(
+  srcWidth: number,
+  srcHeight: number
+): { width: number; height: number } {
+  if (!Number.isFinite(srcWidth) || !Number.isFinite(srcHeight) || srcWidth <= 0 || srcHeight <= 0) {
+    return { width: 1024, height: 1024 };
+  }
+
+  const targetArea = 1024 * 1024;
+  let scale = Math.sqrt(targetArea / (srcWidth * srcHeight));
+  const maxSideLimit = 1344;
+  const minSideLimit = 512;
+
+  const projectedMax = Math.max(srcWidth, srcHeight) * scale;
+  if (projectedMax > maxSideLimit) {
+    scale = maxSideLimit / Math.max(srcWidth, srcHeight);
+  }
+  const projectedMin = Math.min(srcWidth, srcHeight) * scale;
+  if (projectedMin < minSideLimit && Math.max(srcWidth, srcHeight) * (minSideLimit / Math.min(srcWidth, srcHeight)) <= maxSideLimit) {
+    scale = minSideLimit / Math.min(srcWidth, srcHeight);
+  }
+
+  const snap32 = (v: number) => Math.max(512, Math.min(1440, Math.round(v / 32) * 32));
+  return {
+    width: snap32(srcWidth * scale),
+    height: snap32(srcHeight * scale),
+  };
+}
+
+export function closestFalAspectPreset(
+  srcWidth: number,
+  srcHeight: number
+): 'square_hd' | 'portrait_4_3' | 'portrait_16_9' | 'landscape_4_3' | 'landscape_16_9' {
+  if (!srcWidth || !srcHeight) return 'square_hd';
+  const ratio = srcWidth / srcHeight;
+  const candidates: Array<{
+    id: 'square_hd' | 'portrait_4_3' | 'portrait_16_9' | 'landscape_4_3' | 'landscape_16_9';
+    ratio: number;
+  }> = [
+    { id: 'square_hd', ratio: 1 },
+    { id: 'portrait_4_3', ratio: 3 / 4 },
+    { id: 'portrait_16_9', ratio: 9 / 16 },
+    { id: 'landscape_4_3', ratio: 4 / 3 },
+    { id: 'landscape_16_9', ratio: 16 / 9 },
+  ];
+  let best = candidates[0];
+  let minDiff = Math.abs(Math.log(ratio / best.ratio));
+  for (let i = 1; i < candidates.length; i++) {
+    const diff = Math.abs(Math.log(ratio / candidates[i].ratio));
+    if (diff < minDiff) {
+      minDiff = diff;
+      best = candidates[i];
+    }
+  }
+  return best.id;
+}
+
 function canvasToDataUrl(canvas: HTMLCanvasElement, quality: number): { dataUrl: string; mimeType: string } {
   try {
     const webp = canvas.toDataURL('image/webp', quality);

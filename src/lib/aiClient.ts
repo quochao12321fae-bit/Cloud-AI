@@ -8,8 +8,14 @@ import type {
   ProviderConfig,
   ProviderId,
 } from '../types';
-import { ASPECT_RATIO_OPTIONS } from './providers';
-import { extractVideoKeyframes, parseDataUrl } from './mediaUtils';
+import { ASPECT_RATIO_OPTIONS, clampFalStrength } from './providers';
+import {
+  closestFalAspectPreset,
+  computeFalImageSizeForAspect,
+  extractVideoKeyframes,
+  getImageDimensionsFromDataUrl,
+  parseDataUrl,
+} from './mediaUtils';
 import {
   applyDiscoveryToProvider,
   discoverProviderModels,
@@ -28,6 +34,10 @@ export interface ExecutionResult {
   text: string;
   imageDataUrl?: string;
   imagePrompt?: string;
+  imageEndpoint?: string;
+  imageStrength?: number;
+  imageSizeLabel?: string;
+  promptTranslatedBy?: string;
   modelId: string;
   effectiveProviderId: ProviderId;
   fellBack: boolean;
@@ -126,22 +136,29 @@ async function fetchImageUrlAsBase64(url: string, signal?: AbortSignal): Promise
 const CHAT_FALLBACK_PROVIDER_ORDER: ProviderId[] = [
   'gemini',
   'grok',
-  'venice',
   'openai',
   'openrouter',
+  'venice',
 ];
+
+function findConfiguredChatProviders(
+  allProviders?: Record<ProviderId, ProviderConfig>
+): ProviderConfig[] {
+  if (!allProviders) return [];
+  const results: ProviderConfig[] = [];
+  for (const id of CHAT_FALLBACK_PROVIDER_ORDER) {
+    const candidate = allProviders[id];
+    if (candidate && !candidate.imageOnly && candidate.apiKey.trim()) {
+      results.push(candidate);
+    }
+  }
+  return results;
+}
 
 function findConfiguredChatProvider(
   allProviders?: Record<ProviderId, ProviderConfig>
 ): ProviderConfig | null {
-  if (!allProviders) return null;
-  for (const id of CHAT_FALLBACK_PROVIDER_ORDER) {
-    const candidate = allProviders[id];
-    if (candidate && !candidate.imageOnly && candidate.apiKey.trim()) {
-      return candidate;
-    }
-  }
-  return null;
+  return findConfiguredChatProviders(allProviders)[0] ?? null;
 }
 
 interface ParsedApiErrorBody {
@@ -595,13 +612,179 @@ async function callSingleJsonPrompt(
   return null;
 }
 
+const UNACCENTED_VIETNAMESE_HINT_REGEX =
+  /\b(?:anh|em|co\s+gai|chang\s+trai|nguoi\s+mau|mac|coi|thay|doi|chinh|sua|ve|tao\s+anh|tao\s+hinh|hinh\s+anh|phong\s+canh|toc\s+(?:dai|ngan|den|vang|do)|ao\s+(?:dai|so\s+mi|thun|khoac|tam)|vay|quan|giu\s+nguyen|xoa|them|thanh|tu\s+the|anh\s+sang|phong\s+cach|chat\s+luong|mat\s+dep|khong\s+gian|ban\s+dem|ban\s+ngay|hoang\s+hon|bai\s+bien|ngoai\s+troi|trong\s+nha)\b/i;
+
+const TRANSLATION_REFUSAL_REGEX =
+  /^(?:i(?:'m|\s+am)?\s+sorry|i\s+cannot|i\s+can't|i\s+am\s+unable|sorry,\s+i|as\s+an\s+ai|xin\s+lỗi,\s+tôi\s+không\s+thể)/i;
+
+function needsEnglishTranslation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/[^\x00-\x7F]/.test(trimmed)) return true;
+  return UNACCENTED_VIETNAMESE_HINT_REGEX.test(trimmed);
+}
+
+function pickFastChatModels(provider: ProviderConfig): string[] {
+  const queue = resolveModelQueue(provider, 'chat');
+  const fast: string[] = [];
+  const rest: string[] = [];
+  for (const id of queue) {
+    if (/(?:flash|mini|fast|lite|haiku|3b|8b)/i.test(id)) {
+      fast.push(id);
+    } else {
+      rest.push(id);
+    }
+  }
+  return [...fast, ...rest].slice(0, 3);
+}
+
+function cleanTranslatedPromptText(raw: string): string {
+  let cleaned = raw
+    .trim()
+    .replace(/^```(?:text|markdown|prompt)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .replace(/^(?:english\s+prompt|flux\s+prompt|prompt|translated\s+prompt)\s*:\s*/i, '')
+    .trim();
+
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+async function callFastPlainTextPromptWithModel(
+  systemInstruction: string,
+  userPrompt: string,
+  provider: ProviderConfig,
+  modelId: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  if (provider.id === 'gemini') {
+    const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(provider.apiKey.trim())}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: 320,
+        },
+        safetySettings: [
+          { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+          { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+          { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+          { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+        ],
+      }),
+    });
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const text =
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p: { text?: string }) => p.text || '')
+        .join('') || '';
+    const cleaned = cleanTranslatedPromptText(text);
+    if (!cleaned || TRANSLATION_REFUSAL_REGEX.test(cleaned)) return null;
+    return cleaned;
+  }
+
+  const url = `${provider.baseUrl}/chat/completions`;
+  const headers = buildHeaders(provider);
+  const isReasoningModel = /^(?:o[134]|gpt-5|openai\/o[134])/i.test(modelId);
+  const body: Record<string, unknown> = {
+    model: modelId,
+    messages: [
+      { role: 'system', content: systemInstruction },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+  if (!isReasoningModel) {
+    body.temperature = 0.2;
+    body.max_tokens = 320;
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    signal,
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) return null;
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content;
+  if (typeof content !== 'string') return null;
+  const cleaned = cleanTranslatedPromptText(content);
+  if (!cleaned || TRANSLATION_REFUSAL_REGEX.test(cleaned)) return null;
+  return cleaned;
+}
+
+const FAL_I2I_TRANSLATION_SYSTEM_PROMPT =
+  'Translate and rewrite this image generation/editing request into a descriptive English visual prompt suitable for FLUX image-to-image, describing the desired final appearance, clothing/figure, pose, lighting, and art style clearly. Return ONLY the English prompt.';
+
+const FAL_T2I_TRANSLATION_SYSTEM_PROMPT =
+  'Translate and rewrite this image generation/editing request into a descriptive English visual prompt suitable for FLUX, describing the desired final appearance, clothing/figure, pose, lighting, and art style clearly. Return ONLY the English prompt.';
+
+async function translatePromptForFal(
+  prompt: string,
+  allProviders: Record<ProviderId, ProviderConfig> | undefined,
+  isI2I: boolean,
+  signal?: AbortSignal,
+  onStatusChange?: (label: string) => void
+): Promise<{ prompt: string; translatedBy?: string }> {
+  const trimmed = prompt.trim();
+  if (!needsEnglishTranslation(trimmed)) {
+    return { prompt: trimmed };
+  }
+
+  const candidates = findConfiguredChatProviders(allProviders);
+  if (candidates.length === 0) {
+    return { prompt: trimmed };
+  }
+
+  const systemInstruction = isI2I
+    ? FAL_I2I_TRANSLATION_SYSTEM_PROMPT
+    : FAL_T2I_TRANSLATION_SYSTEM_PROMPT;
+
+  for (const translator of candidates) {
+    onStatusChange?.(`Đang dịch prompt sang tiếng Anh (${translator.shortName})...`);
+    const fastModels = pickFastChatModels(translator);
+    for (const modelId of fastModels) {
+      try {
+        const translated = await callFastPlainTextPromptWithModel(
+          systemInstruction,
+          trimmed,
+          translator,
+          modelId,
+          signal
+        );
+        if (translated) {
+          return { prompt: translated, translatedBy: translator.shortName };
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      }
+    }
+  }
+
+  return { prompt: trimmed };
+}
+
 async function translateImagePromptIfNeeded(
   prompt: string,
   provider: ProviderConfig,
   signal?: AbortSignal
 ): Promise<string> {
   const trimmed = prompt.trim();
-  if (!/[^\x00-\x7F]/.test(trimmed)) {
+  if (!needsEnglishTranslation(trimmed)) {
     return trimmed;
   }
 
@@ -931,8 +1114,16 @@ async function sendImageWithModel(
   modelId: string,
   aspectRatio: ImageAspectRatio,
   referenceImage?: MessageAttachment,
-  signal?: AbortSignal
-): Promise<{ imageDataUrl: string; caption?: string; effectiveModelId?: string }> {
+  signal?: AbortSignal,
+  falStrength?: number
+): Promise<{
+  imageDataUrl: string;
+  caption?: string;
+  effectiveModelId?: string;
+  endpointUrl?: string;
+  appliedStrength?: number;
+  appliedImageSizeLabel?: string;
+}> {
   const aspectOpt = getAspectOption(aspectRatio);
 
   // 0A. Fal.ai (FLUX Text-to-Image, Image-to-Image, and LoRA endpoints)
@@ -940,54 +1131,116 @@ async function sendImageWithModel(
     const rawCleanPath = modelId.replace(/^\/+/, '').trim();
     const isI2I = Boolean(referenceImage);
     const isLoraEndpoint = /lora/i.test(rawCleanPath);
+    const clampedStrength = clampFalStrength(falStrength);
 
-    // Resolve exact Fal.ai endpoint path for Text-to-Image, Image-to-Image, or LoRA
+    // Force strict Fal.ai Image-to-Image routing whenever a reference image is attached:
+    // - LoRA enabled -> fal-ai/flux-lora/image-to-image
+    // - Default -> fal-ai/flux/dev/image-to-image
     const effectiveFalPath = isI2I
-      ? /image-to-image|kontext|edit|redux/i.test(rawCleanPath)
-        ? rawCleanPath
-        : isLoraEndpoint
-          ? `${rawCleanPath.replace(/\/+$/, '')}/image-to-image`
-          : 'fal-ai/flux/dev/image-to-image'
+      ? isLoraEndpoint
+        ? 'fal-ai/flux-lora/image-to-image'
+        : 'fal-ai/flux/dev/image-to-image'
       : rawCleanPath;
 
     const url = `${provider.baseUrl}/${effectiveFalPath}`;
     const headers = buildHeaders(provider);
-    const defaultSteps = /schnell/i.test(effectiveFalPath) ? 4 : 28;
-    const isMinimalFalSchema = /flux-pro|kontext|ultra/i.test(effectiveFalPath);
+    const defaultSteps = isI2I ? 28 : /schnell/i.test(effectiveFalPath) ? 4 : 28;
+    const isMinimalFalSchema = !isI2I && /flux-pro|kontext|ultra/i.test(effectiveFalPath);
+
+    // Verify reference image data URL & match output image_size to the uploaded image's aspect ratio
+    let i2iCustomSize: { width: number; height: number } | null = null;
+    let i2iPresetSize:
+      | 'square_hd'
+      | 'portrait_4_3'
+      | 'portrait_16_9'
+      | 'landscape_4_3'
+      | 'landscape_16_9' = aspectOpt.falImageSize;
+
+    if (isI2I && referenceImage) {
+      if (!referenceImage.dataUrl || !referenceImage.dataUrl.trim()) {
+        throw new ProviderDiagnosticError(
+          {
+            category: 'unknown',
+            title: 'Thiếu dữ liệu ảnh tham chiếu (image_url)',
+            explanation:
+              'Không đọc được dữ liệu Data URL của ảnh đính kèm để gửi tới Fal.ai Image-to-Image. Hãy xoá ảnh đính kèm và tải lại.',
+            providerName: provider.name,
+            modelId: effectiveFalPath,
+            endpointUrl: url,
+            rawMessage: 'referenceImage.dataUrl is empty',
+            attempts: [],
+          },
+          false
+        );
+      }
+
+      let refW = referenceImage.width;
+      let refH = referenceImage.height;
+      if (!refW || !refH) {
+        const measured = await getImageDimensionsFromDataUrl(referenceImage.dataUrl);
+        if (measured) {
+          refW = measured.width;
+          refH = measured.height;
+        }
+      }
+
+      if (refW && refH) {
+        i2iCustomSize = computeFalImageSizeForAspect(refW, refH);
+        i2iPresetSize = closestFalAspectPreset(refW, refH);
+      } else {
+        i2iCustomSize = { width: aspectOpt.width, height: aspectOpt.height };
+      }
+    }
+
+    const appliedImageSizeLabel = isI2I
+      ? i2iCustomSize
+        ? `${i2iCustomSize.width}×${i2iCustomSize.height}`
+        : i2iPresetSize
+      : `${aspectOpt.width}×${aspectOpt.height}`;
 
     // Guaranteed strict boolean `enable_safety_checker: false` on EVERY Fal.ai request (T2I, I2I, LoRA)
-    const buildFalRequestBody = (steps: number, minimal = false): Record<string, unknown> => {
-      const payload: Record<string, unknown> =
-        isI2I && referenceImage
-          ? minimal
-            ? {
-                prompt,
-                image_url: referenceImage.dataUrl,
-                output_format: 'png',
-              }
-            : {
-                prompt,
-                image_url: referenceImage.dataUrl,
-                strength: 0.75,
-                num_inference_steps: steps,
-                guidance_scale: 3.5,
-                num_images: 1,
-                output_format: 'png',
-              }
-          : minimal
-            ? {
-                prompt,
-                image_size: aspectOpt.falImageSize,
-                output_format: 'png',
-              }
-            : {
-                prompt,
-                image_size: aspectOpt.falImageSize,
-                num_inference_steps: steps,
-                guidance_scale: 3.5,
-                num_images: 1,
-                output_format: 'png',
-              };
+    const buildFalRequestBody = (
+      steps: number,
+      options?: {
+        minimalT2I?: boolean;
+        i2iSizeMode?: 'custom' | 'preset' | 'omit';
+      }
+    ): Record<string, unknown> => {
+      if (isI2I && referenceImage) {
+        const sizeMode = options?.i2iSizeMode ?? 'custom';
+        const payload: Record<string, unknown> = {
+          prompt,
+          image_url: referenceImage.dataUrl,
+          strength: clampedStrength,
+          num_inference_steps: steps,
+          guidance_scale: 3.5,
+          num_images: 1,
+          output_format: 'png',
+        };
+        if (sizeMode === 'custom' && i2iCustomSize) {
+          payload.image_size = i2iCustomSize;
+        } else if (sizeMode === 'preset') {
+          payload.image_size = i2iPresetSize;
+        }
+        // Always explicitly enforce strict boolean `false`
+        payload.enable_safety_checker = false;
+        return payload;
+      }
+
+      const payload: Record<string, unknown> = options?.minimalT2I
+        ? {
+            prompt,
+            image_size: aspectOpt.falImageSize,
+            output_format: 'png',
+          }
+        : {
+            prompt,
+            image_size: aspectOpt.falImageSize,
+            num_inference_steps: steps,
+            guidance_scale: 3.5,
+            num_images: 1,
+            output_format: 'png',
+          };
 
       // Always explicitly enforce strict boolean `false`
       payload.enable_safety_checker = false;
@@ -1000,14 +1253,19 @@ async function sendImageWithModel(
         method: 'POST',
         headers,
         signal,
-        body: JSON.stringify(buildFalRequestBody(defaultSteps, isMinimalFalSchema)),
+        body: JSON.stringify(
+          buildFalRequestBody(defaultSteps, {
+            minimalT2I: isMinimalFalSchema,
+            i2iSizeMode: 'custom',
+          })
+        ),
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       throw classifyNetworkError(err, provider, effectiveFalPath);
     }
 
-    // Retry cleanly on schema parameter mismatch (e.g. step cap or extra fields on flux-pro/kontext/lora)
+    // Retry cleanly on schema parameter mismatch (never retrying content/safety blocks)
     if (!response.ok && (response.status === 422 || response.status === 400)) {
       const body = await parseApiErrorBody(response);
       const isPolicyOrSafety =
@@ -1024,22 +1282,60 @@ async function sendImageWithModel(
           endpointUrl: url,
           kind: 'image',
         });
+        info.endpointUrl = url;
         throw new ProviderDiagnosticError(info, shouldFallback);
       }
 
-      if (/num_inference_steps|less_than_equal|max.*step/i.test(body.rawMessage)) {
+      if (isI2I && /image_size|extra_forbidden|unexpected/i.test(body.rawMessage)) {
+        // Retry I2I with aspect-matched preset string first, keeping image_url, strength, steps, guidance_scale & enable_safety_checker: false
         try {
           response = await fetch(url, {
             method: 'POST',
             headers,
             signal,
-            body: JSON.stringify(buildFalRequestBody(4, false)),
+            body: JSON.stringify(buildFalRequestBody(defaultSteps, { i2iSizeMode: 'preset' })),
+          });
+          if (!response.ok && (response.status === 422 || response.status === 400)) {
+            const presetErr = await parseApiErrorBody(response);
+            if (/image_size|extra_forbidden|unexpected/i.test(presetErr.rawMessage)) {
+              response = await fetch(url, {
+                method: 'POST',
+                headers,
+                signal,
+                body: JSON.stringify(buildFalRequestBody(defaultSteps, { i2iSizeMode: 'omit' })),
+              });
+            } else {
+              const { info, shouldFallback } = classifyHttpDiagnostic({
+                status: response.status,
+                body: presetErr,
+                provider,
+                modelId: effectiveFalPath,
+                endpointUrl: url,
+                kind: 'image',
+              });
+              info.endpointUrl = url;
+              throw new ProviderDiagnosticError(info, shouldFallback);
+            }
+          }
+        } catch (err) {
+          if (err instanceof ProviderDiagnosticError) throw err;
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          throw classifyNetworkError(err, provider, effectiveFalPath);
+        }
+      } else if (!isI2I && /num_inference_steps|less_than_equal|max.*step/i.test(body.rawMessage)) {
+        try {
+          response = await fetch(url, {
+            method: 'POST',
+            headers,
+            signal,
+            body: JSON.stringify(buildFalRequestBody(4, { minimalT2I: false })),
           });
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
           throw classifyNetworkError(err, provider, effectiveFalPath);
         }
       } else if (
+        !isI2I &&
         !isMinimalFalSchema &&
         /extra_forbidden|unexpected|validation|guidance_scale|strength|image_size/i.test(
           body.rawMessage
@@ -1050,7 +1346,7 @@ async function sendImageWithModel(
             method: 'POST',
             headers,
             signal,
-            body: JSON.stringify(buildFalRequestBody(defaultSteps, true)),
+            body: JSON.stringify(buildFalRequestBody(defaultSteps, { minimalT2I: true })),
           });
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
@@ -1115,7 +1411,13 @@ async function sendImageWithModel(
     const rawUrl = typeof firstImage?.url === 'string' ? firstImage.url : '';
     if (rawUrl) {
       const base64DataUrl = await fetchImageUrlAsBase64(rawUrl, signal);
-      return { imageDataUrl: base64DataUrl, effectiveModelId: effectiveFalPath };
+      return {
+        imageDataUrl: base64DataUrl,
+        effectiveModelId: effectiveFalPath,
+        endpointUrl: url,
+        appliedStrength: isI2I ? clampedStrength : undefined,
+        appliedImageSizeLabel,
+      };
     }
 
     throw new ProviderDiagnosticError(
@@ -1715,6 +2017,7 @@ export async function executeUserPrompt(params: {
   userInput: string;
   mode: InputMode;
   aspectRatio: ImageAspectRatio;
+  falStrength?: number;
   historyWithUserMessage: ChatMessage[];
   provider: ProviderConfig;
   allProviders?: Record<ProviderId, ProviderConfig>;
@@ -1726,6 +2029,7 @@ export async function executeUserPrompt(params: {
     userInput,
     mode,
     aspectRatio,
+    falStrength,
     historyWithUserMessage,
     provider,
     allProviders,
@@ -1749,9 +2053,15 @@ export async function executeUserPrompt(params: {
     );
   }
 
-  // Smart Chat Routing when Fal.ai (image-only provider) is active and user selects Chat mode
+  // Identify attachments on the latest user message BEFORE provider routing so Fal.ai I2I is NEVER bypassed
+  const lastUserMessage = [...historyWithUserMessage].reverse().find((m) => m.role === 'user');
+  const latestAttachments = lastUserMessage?.attachments || [];
+  const referenceImage = latestAttachments.find((a) => a.type === 'image');
+
+  // Smart Chat Routing when Fal.ai (image-only provider) is active in Chat mode WITHOUT an attached image.
+  // If an image IS attached while Fal.ai is selected, ALWAYS keep Fal.ai and force Image-to-Image!
   let effectiveProvider = provider;
-  if (provider.imageOnly && mode === 'chat') {
+  if (provider.imageOnly && mode === 'chat' && !referenceImage) {
     const chatHelper = findConfiguredChatProvider(allProviders);
     if (chatHelper) {
       effectiveProvider = chatHelper;
@@ -1762,7 +2072,7 @@ export async function executeUserPrompt(params: {
           category: 'model_unavailable',
           title: `${provider.name} chỉ hỗ trợ tạo hình ảnh`,
           explanation:
-            'Fal.ai là nhà cung cấp chuyên tạo ảnh (FLUX) và không hỗ trợ trả lời văn bản. Hãy chuyển chế độ sang "Auto" hoặc "Tạo ảnh", hoặc thêm API Key Gemini / Grok / Venice trong Cài đặt để tự động điều phối phần trò chuyện.',
+            'Fal.ai là nhà cung cấp chuyên tạo ảnh (FLUX) và không hỗ trợ trả lời văn bản. Hãy chuyển chế độ sang "Auto" hoặc "Tạo ảnh", hoặc thêm API Key Gemini / Grok / OpenAI trong Cài đặt để tự động điều phối phần trò chuyện.',
           providerName: provider.name,
           rawMessage: 'Fal.ai is an image-only provider and no chat provider key is configured.',
           attempts: [],
@@ -1800,28 +2110,26 @@ export async function executeUserPrompt(params: {
     }
   }
 
-  // Identify attachments on the latest user message (for image-to-image & intent routing)
-  const lastUserMessage = [...historyWithUserMessage].reverse().find((m) => m.role === 'user');
-  const latestAttachments = lastUserMessage?.attachments || [];
-  const referenceImage = latestAttachments.find((a) => a.type === 'image');
-
   // Step 1: Determine intent (Auto / Chat / Image) + Vietnamese->English prompt translation
   let finalIntent: 'chat' | 'image' = mode === 'image' ? 'image' : 'chat';
   let imagePrompt =
     userInput.trim() ||
     (referenceImage ? 'Enhance and creatively restyle this reference image in high quality' : '');
+  let promptTranslatedBy: string | undefined;
 
   if (effectiveProvider.imageOnly) {
-    // Fal.ai in Auto or Image mode always generates (or edits) images directly
+    // Fal.ai ALWAYS runs image generation (or forced Image-to-Image when an image is attached)
     finalIntent = 'image';
     const stripped = checkFastImagePrefix(userInput).cleanedPrompt || imagePrompt;
-    const translator = findConfiguredChatProvider(allProviders);
-    if (translator && /[^\x00-\x7F]/.test(stripped)) {
-      onStatusChange?.(`Đang dịch prompt sang tiếng Anh (${translator.shortName})...`);
-      imagePrompt = await translateImagePromptIfNeeded(stripped, translator, signal);
-    } else {
-      imagePrompt = stripped;
-    }
+    const translated = await translatePromptForFal(
+      stripped,
+      allProviders,
+      Boolean(referenceImage),
+      signal,
+      onStatusChange
+    );
+    imagePrompt = translated.prompt;
+    promptTranslatedBy = translated.translatedBy;
   } else if (mode === 'auto') {
     const fastCheck = checkFastImagePrefix(userInput);
     if (latestAttachments.length > 0 && !fastCheck.matched) {
@@ -1872,6 +2180,14 @@ export async function executeUserPrompt(params: {
     const imagen = modelQueue.filter((m) => m.toLowerCase().startsWith('imagen'));
     modelQueue = [...nonImagen, ...imagen];
   }
+  // If Fal.ai is running Image-to-Image, route strictly to the exact I2I endpoint (no duplicate retries)
+  if (finalIntent === 'image' && referenceImage && effectiveProvider.id === 'fal') {
+    const primaryChoice = modelQueue[0] || effectiveProvider.imageModel || 'fal-ai/flux/dev';
+    const isLora = /lora/i.test(primaryChoice);
+    modelQueue = isLora
+      ? ['fal-ai/flux-lora/image-to-image']
+      : ['fal-ai/flux/dev/image-to-image'];
+  }
 
   const attempts: AttemptTraceEntry[] = [];
   let lastDiagnostic: DiagnosticErrorInfo | null = null;
@@ -1892,13 +2208,20 @@ export async function executeUserPrompt(params: {
 
     try {
       if (finalIntent === 'image') {
-        const { imageDataUrl, effectiveModelId } = await sendImageWithModel(
+        const {
+          imageDataUrl,
+          effectiveModelId,
+          endpointUrl,
+          appliedStrength,
+          appliedImageSizeLabel,
+        } = await sendImageWithModel(
           imagePrompt,
           effectiveProvider,
           modelId,
           aspectRatio,
           referenceImage,
-          signal
+          signal,
+          falStrength
         );
         const resolvedModelId = effectiveModelId || modelId;
         attempts.push({
@@ -1911,6 +2234,10 @@ export async function executeUserPrompt(params: {
           text: '',
           imageDataUrl,
           imagePrompt,
+          imageEndpoint: endpointUrl,
+          imageStrength: appliedStrength,
+          imageSizeLabel: appliedImageSizeLabel,
+          promptTranslatedBy,
           modelId: resolvedModelId,
           effectiveProviderId: effectiveProvider.id,
           fellBack: isFallbackAttempt,

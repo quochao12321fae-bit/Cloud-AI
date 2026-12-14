@@ -12,7 +12,12 @@ import type {
   StorageStatus,
 } from './types';
 import { processMediaFiles } from './lib/mediaUtils';
-import { createDefaultSettings, PROVIDER_ORDER } from './lib/providers';
+import {
+  clampFalStrength,
+  createDefaultSettings,
+  DEFAULT_FAL_STRENGTH,
+  PROVIDER_ORDER,
+} from './lib/providers';
 import { applyDiscoveryToProvider, type DiscoveryResult } from './lib/modelDiscovery';
 import {
   clearAllSessions,
@@ -208,6 +213,13 @@ export default function App() {
     persistSettingsUpdate({
       ...settings,
       aspectRatio,
+    });
+  };
+
+  const handleChangeFalStrength = (strength: number) => {
+    persistSettingsUpdate({
+      ...settings,
+      falStrength: clampFalStrength(strength),
     });
   };
 
@@ -407,22 +419,25 @@ export default function App() {
   const runPromptAgainstSession = async (
     targetSession: ChatSession,
     promptText: string,
-    modeOverride?: InputMode
+    modeOverride?: InputMode,
+    historyOverride?: ChatMessage[]
   ) => {
     const activeProvider =
       latestSettingsRef.current.providers[latestSettingsRef.current.activeProviderId];
     const effectiveMode = modeOverride ?? latestSettingsRef.current.mode;
-    const latestUserMsg = [...targetSession.messages].reverse().find((m) => m.role === 'user');
+    const effectiveHistory = historyOverride ?? targetSession.messages;
+    const latestUserMsg = [...effectiveHistory].reverse().find((m) => m.role === 'user');
     const latestAttachments = latestUserMsg?.attachments || [];
     const fastImg = checkFastImagePrefix(promptText).matched;
 
-    const isLikelyImage =
-      effectiveMode === 'image' ||
-      (Boolean(activeProvider.imageOnly) && effectiveMode !== 'chat') ||
-      (effectiveMode === 'auto' && fastImg);
-
     const hasVideoAttachment = latestAttachments.some((a) => a.type === 'video');
     const hasImageAttachment = latestAttachments.some((a) => a.type === 'image');
+
+    const isLikelyImage =
+      effectiveMode === 'image' ||
+      (activeProvider.id === 'fal' && hasImageAttachment) ||
+      (Boolean(activeProvider.imageOnly) && effectiveMode !== 'chat') ||
+      (effectiveMode === 'auto' && fastImg);
 
     setGeneratingLabel(
       isLikelyImage
@@ -445,7 +460,8 @@ export default function App() {
         userInput: promptText,
         mode: effectiveMode,
         aspectRatio: latestSettingsRef.current.aspectRatio,
-        historyWithUserMessage: targetSession.messages,
+        falStrength: latestSettingsRef.current.falStrength,
+        historyWithUserMessage: effectiveHistory,
         provider: activeProvider,
         allProviders: latestSettingsRef.current.providers,
         signal: controller.signal,
@@ -459,6 +475,10 @@ export default function App() {
         content: result.text,
         imageDataUrl: result.imageDataUrl,
         imagePrompt: result.imagePrompt,
+        imageEndpoint: result.imageEndpoint,
+        imageStrength: result.imageStrength,
+        imageSizeLabel: result.imageSizeLabel,
+        promptTranslatedBy: result.promptTranslatedBy,
         providerId: result.effectiveProviderId,
         modelId: result.modelId,
         fellBack: result.fellBack,
@@ -608,19 +628,27 @@ export default function App() {
   const handleRegenerateImage = async (targetMessage: ChatMessage) => {
     if (!activeSession || isGenerating) return;
 
-    let promptToUse = targetMessage.imagePrompt?.trim() || '';
-    if (!promptToUse) {
-      const msgIdx = activeSession.messages.findIndex((m) => m.id === targetMessage.id);
-      for (let i = msgIdx - 1; i >= 0; i--) {
-        if (activeSession.messages[i].role === 'user') {
-          promptToUse = activeSession.messages[i].content.trim();
-          break;
-        }
+    const msgIdx = activeSession.messages.findIndex((m) => m.id === targetMessage.id);
+    let sourceUserIdx = -1;
+    for (let i = msgIdx - 1; i >= 0; i--) {
+      if (activeSession.messages[i].role === 'user') {
+        sourceUserIdx = i;
+        break;
       }
     }
-    if (!promptToUse) return;
 
-    await runPromptAgainstSession(activeSession, promptToUse, 'image');
+    const promptToUse =
+      targetMessage.imagePrompt?.trim() ||
+      (sourceUserIdx >= 0 ? activeSession.messages[sourceUserIdx].content.trim() : '');
+    const sourceHistory =
+      sourceUserIdx >= 0 ? activeSession.messages.slice(0, sourceUserIdx + 1) : activeSession.messages;
+    const hasRefImage =
+      sourceUserIdx >= 0 &&
+      Boolean(activeSession.messages[sourceUserIdx].attachments?.some((a) => a.type === 'image'));
+
+    if (!promptToUse && !hasRefImage) return;
+
+    await runPromptAgainstSession(activeSession, promptToUse, 'image', sourceHistory);
   };
 
   return (
@@ -688,6 +716,7 @@ export default function App() {
             value={inputText}
             mode={settings.mode}
             aspectRatio={settings.aspectRatio}
+            falStrength={settings.falStrength ?? DEFAULT_FAL_STRENGTH}
             activeProviderId={settings.activeProviderId}
             activeProviderShortName={settings.providers[settings.activeProviderId].shortName}
             hasGeminiKey={Boolean(settings.providers.gemini.apiKey.trim())}
@@ -697,6 +726,7 @@ export default function App() {
             onChange={setInputText}
             onChangeMode={handleChangeMode}
             onChangeAspectRatio={handleChangeAspectRatio}
+            onChangeFalStrength={handleChangeFalStrength}
             onAddFiles={(files) => void handleAddFiles(files)}
             onRemoveAttachment={handleRemoveAttachment}
             onSwitchToGemini={handleSwitchToGemini}

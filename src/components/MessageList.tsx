@@ -60,6 +60,12 @@ interface MessageListProps {
 const ImageCard: React.FC<{
   imageUrl: string;
   prompt?: string;
+  endpointUrl?: string;
+  strength?: number;
+  imageSizeLabel?: string;
+  translatedBy?: string;
+  providerId?: ProviderId;
+  modelId?: string;
   createdAt: number;
   isGenerating: boolean;
   onZoom: () => void;
@@ -69,6 +75,12 @@ const ImageCard: React.FC<{
 }> = ({
   imageUrl,
   prompt,
+  endpointUrl,
+  strength,
+  imageSizeLabel,
+  translatedBy,
+  providerId,
+  modelId,
   createdAt,
   isGenerating,
   onZoom,
@@ -83,6 +95,9 @@ const ImageCard: React.FC<{
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const shareSupported = canShareImageFiles();
+  const displayEndpoint =
+    endpointUrl || (providerId === 'fal' && modelId ? `https://fal.run/${modelId}` : undefined);
+  const showDirectSubtitle = Boolean(displayEndpoint || providerId === 'fal');
 
   const handleDownload = async () => {
     await downloadImageBlob(imageUrl, createdAt);
@@ -237,49 +252,103 @@ const ImageCard: React.FC<{
         </div>
       </div>
 
-      {/* Collapsible Prompt Drawer + 1-Tap Copy */}
-      {prompt && (
-        <div className="border-t border-zinc-200/65 dark:border-zinc-800/80 px-3 py-2 bg-white/50 dark:bg-zinc-900/40">
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => setPromptExpanded((prev) => !prev)}
-              aria-expanded={promptExpanded}
-              className="inline-flex items-center gap-1 rounded-full bg-zinc-200/70 dark:bg-zinc-800 px-2.5 py-0.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <span>Prompt</span>
-              {promptExpanded ? (
-                <ChevronUp className="h-3 w-3" />
-              ) : (
-                <ChevronDown className="h-3 w-3" />
+      {/* Direct Verification Subtitle for Fal.ai (Endpoint + Translated English Prompt) */}
+      {showDirectSubtitle ? (
+        <div className="border-t border-zinc-200/65 dark:border-zinc-800/80 px-3 py-2.5 bg-white/60 dark:bg-zinc-900/50 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 text-[11px] font-mono text-zinc-600 dark:text-zinc-400">
+              {displayEndpoint && (
+                <span className="truncate max-w-full select-all" title={displayEndpoint}>
+                  {displayEndpoint}
+                </span>
               )}
-            </button>
+              {typeof strength === 'number' && (
+                <span className="text-zinc-500 dark:text-zinc-500 whitespace-nowrap">
+                  strength: {strength.toFixed(2)}
+                </span>
+              )}
+              {imageSizeLabel && (
+                <span className="text-zinc-500 dark:text-zinc-500 whitespace-nowrap">
+                  {imageSizeLabel}
+                </span>
+              )}
+            </div>
 
-            <button
-              type="button"
-              onClick={() => void handleCopyPrompt()}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              {copiedPrompt ? (
-                <>
-                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                  <span>Đã chép Prompt</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3 w-3" />
-                  <span>Sao chép Prompt</span>
-                </>
-              )}
-            </button>
+            {prompt && (
+              <button
+                type="button"
+                onClick={() => void handleCopyPrompt()}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {copiedPrompt ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                    <span>Đã chép Prompt</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Sao chép Prompt</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
-          {promptExpanded && (
-            <p className="mt-2 text-xs leading-relaxed text-zinc-600 dark:text-zinc-300 select-text">
+          {prompt && (
+            <p className="text-[11.5px] leading-relaxed text-zinc-600 dark:text-zinc-300 select-text break-words">
+              <span className="font-medium text-zinc-500 dark:text-zinc-400 mr-1.5">
+                {translatedBy ? `Prompt (EN · ${translatedBy}):` : 'Prompt (EN):'}
+              </span>
               {prompt}
             </p>
           )}
         </div>
+      ) : (
+        /* Collapsible Prompt Drawer + 1-Tap Copy for other providers */
+        prompt && (
+          <div className="border-t border-zinc-200/65 dark:border-zinc-800/80 px-3 py-2 bg-white/50 dark:bg-zinc-900/40">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setPromptExpanded((prev) => !prev)}
+                aria-expanded={promptExpanded}
+                className="inline-flex items-center gap-1 rounded-full bg-zinc-200/70 dark:bg-zinc-800 px-2.5 py-0.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <span>Prompt</span>
+                {promptExpanded ? (
+                  <ChevronUp className="h-3 w-3" />
+                ) : (
+                  <ChevronDown className="h-3 w-3" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyPrompt()}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {copiedPrompt ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                    <span>Đã chép Prompt</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>Sao chép Prompt</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {promptExpanded && (
+              <p className="mt-2 text-xs leading-relaxed text-zinc-600 dark:text-zinc-300 select-text">
+                {prompt}
+              </p>
+            )}
+          </div>
+        )
       )}
     </div>
   );
@@ -804,6 +873,12 @@ export const MessageList: React.FC<MessageListProps> = ({
                     <ImageCard
                       imageUrl={msg.imageDataUrl}
                       prompt={msg.imagePrompt}
+                      endpointUrl={msg.imageEndpoint}
+                      strength={msg.imageStrength}
+                      imageSizeLabel={msg.imageSizeLabel}
+                      translatedBy={msg.promptTranslatedBy}
+                      providerId={msg.providerId}
+                      modelId={msg.modelId}
                       createdAt={msg.createdAt}
                       isGenerating={isGenerating}
                       onZoom={() =>
