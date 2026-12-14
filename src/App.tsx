@@ -477,7 +477,10 @@ export default function App() {
         const withoutCurrent = prev.filter((s) => s.id !== completedSession.id);
         return [completedSession, ...withoutCurrent];
       });
-      await saveSession(completedSession);
+      const savedOk = await saveSession(completedSession);
+      if (!savedOk) {
+        showToast('Bộ nhớ trình duyệt gần đầy — hãy xuất sao lưu hoặc xoá bớt ảnh/video cũ.');
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;

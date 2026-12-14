@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lumina-ai-pwa-v3';
+const CACHE_NAME = 'lumina-ai-pwa-v4';
 
 const PRECACHE_ASSETS = [
   './',
@@ -69,6 +69,16 @@ self.addEventListener('fetch', (event) => {
     url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com';
 
   if (!isSameOrigin && !isGoogleFont) {
+    return;
+  }
+
+  // Never intercept Vite dev server / source module requests
+  if (
+    isSameOrigin &&
+    (url.pathname.startsWith('/@') ||
+      url.pathname.startsWith('/src/') ||
+      url.pathname.startsWith('/node_modules/'))
+  ) {
     return;
   }
 

@@ -15,13 +15,18 @@ export async function loadSettings(): Promise<AppSettings> {
   }
 }
 
-export async function saveSettings(settings: AppSettings): Promise<void> {
-  await set(SETTINGS_KEY, settings, luminaStore);
+export async function saveSettings(settings: AppSettings): Promise<boolean> {
+  try {
+    await set(SETTINGS_KEY, settings, luminaStore);
+  } catch {
+    return false;
+  }
   try {
     window.localStorage.setItem('lumina-theme', settings.theme);
   } catch {
     // Ignore localStorage quota/privacy issues
   }
+  return true;
 }
 
 export async function loadAllSessions(): Promise<ChatSession[]> {
@@ -41,8 +46,13 @@ export async function loadAllSessions(): Promise<ChatSession[]> {
   }
 }
 
-export async function saveSession(session: ChatSession): Promise<void> {
-  await set(`${SESSION_PREFIX}${session.id}`, session, luminaStore);
+export async function saveSession(session: ChatSession): Promise<boolean> {
+  try {
+    await set(`${SESSION_PREFIX}${session.id}`, session, luminaStore);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function deleteSessionById(sessionId: string): Promise<void> {

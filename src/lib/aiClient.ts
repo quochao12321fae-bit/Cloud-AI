@@ -503,14 +503,17 @@ async function callSingleJsonPromptWithModel(
 
   const url = `${provider.baseUrl}/chat/completions`;
   const headers = buildHeaders(provider);
-  const baseBody = {
+  const isReasoningModel = /^(?:o[134]|gpt-5|openai\/o[134])/i.test(modelId);
+  const baseBody: Record<string, unknown> = {
     model: modelId,
-    temperature: 0.1,
     messages: [
       { role: 'system', content: systemInstruction },
       { role: 'user', content: userPrompt },
     ],
   };
+  if (!isReasoningModel) {
+    baseBody.temperature = 0.1;
+  }
 
   let res = await fetch(url, {
     method: 'POST',
@@ -520,11 +523,12 @@ async function callSingleJsonPromptWithModel(
   });
 
   if (!res.ok && res.status === 400) {
+    const plainBody = { model: modelId, messages: baseBody.messages };
     res = await fetch(url, {
       method: 'POST',
       headers,
       signal,
-      body: JSON.stringify(baseBody),
+      body: JSON.stringify(plainBody),
     });
   }
 
@@ -584,6 +588,9 @@ Reply ONLY with valid JSON: {"imagePrompt": "your detailed English prompt"}`;
   return trimmed;
 }
 
+const POSSIBLE_IMAGE_INTENT_HINT_REGEX =
+  /(?:vẽ|tạo\s+ảnh|tạo\s+hình|tạo\s+tranh|tạo\s+logo|tạo\s+poster|tạo\s+banner|tạo\s+avatar|hình\s+ảnh|bức\s+tranh|minh\s+họa|thiết\s+kế\s+logo|hình\s+nền|draw|paint|sketch|illustrat|generate\s+(?:an?\s+)?(?:image|photo|picture|art|logo|poster|wallpaper)|create\s+(?:an?\s+)?(?:image|photo|picture|art|logo|poster|wallpaper)|make\s+(?:an?\s+)?(?:image|photo|picture|logo|wallpaper)|render\s+(?:an?\s+)?(?:image|3d|scene)|\/img)/i;
+
 export async function routeAutoIntent(
   userInput: string,
   provider: ProviderConfig,
@@ -597,6 +604,11 @@ export async function routeAutoIntent(
       signal
     );
     return { intent: 'image', imagePrompt: translated };
+  }
+
+  // Fast-path pure chat queries with zero image keywords -> saves 1 full LLM round-trip & 50% quota!
+  if (!POSSIBLE_IMAGE_INTENT_HINT_REGEX.test(userInput)) {
+    return { intent: 'chat' };
   }
 
   const systemPrompt = `You are a strict intent router for an AI chat and image generation app.
@@ -639,18 +651,23 @@ async function sendChatWithModel(
 
   if (provider.id === 'gemini') {
     const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(provider.apiKey.trim())}`;
-    const contents = cleanHistory.map((m) => {
+
+    // Build Gemini contents with non-empty parts and merged consecutive same-role turns
+    const rawContents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
+    for (const m of cleanHistory) {
       const parts: Array<Record<string, unknown>> = [];
 
       if (m.attachments && m.attachments.length > 0) {
         for (const att of m.attachments) {
           const parsed = parseDataUrl(att.dataUrl);
-          parts.push({
-            inlineData: {
-              mimeType: att.mimeType || parsed.mimeType,
-              data: parsed.base64,
-            },
-          });
+          if (parsed.base64) {
+            parts.push({
+              inlineData: {
+                mimeType: att.mimeType || parsed.mimeType,
+                data: parsed.base64,
+              },
+            });
+          }
         }
       }
 
@@ -666,11 +683,22 @@ async function sendChatWithModel(
         parts.push({ text: textBody });
       }
 
-      return {
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts,
-      };
-    });
+      if (parts.length === 0) continue;
+
+      const role: 'user' | 'model' = m.role === 'assistant' ? 'model' : 'user';
+      const prev = rawContents[rawContents.length - 1];
+      if (prev && prev.role === role) {
+        prev.parts.push(...parts);
+      } else {
+        rawContents.push({ role, parts });
+      }
+    }
+
+    // Gemini requires the first turn to be 'user'
+    while (rawContents.length > 0 && rawContents[0].role !== 'user') {
+      rawContents.shift();
+    }
+    const contents = rawContents;
 
     let response: Response;
     try {
@@ -887,15 +915,33 @@ async function sendImageWithModel(
 
     const url = `${provider.baseUrl}/${effectiveFalPath}`;
     const headers = buildHeaders(provider);
-    const makeFalBody = (steps: number) =>
-      isI2I && referenceImage
+    const defaultSteps = /schnell/i.test(effectiveFalPath) ? 4 : 28;
+    const isMinimalFalSchema = /flux-pro|kontext|ultra/i.test(effectiveFalPath);
+
+    const makeFalBody = (steps: number, minimal = false) => {
+      if (isI2I && referenceImage) {
+        return minimal
+          ? {
+              prompt,
+              image_url: referenceImage.dataUrl,
+              enable_safety_checker: false,
+              output_format: 'png',
+            }
+          : {
+              prompt,
+              image_url: referenceImage.dataUrl,
+              strength: 0.75,
+              num_inference_steps: steps,
+              guidance_scale: 3.5,
+              num_images: 1,
+              enable_safety_checker: false,
+              output_format: 'png',
+            };
+      }
+      return minimal
         ? {
             prompt,
-            image_url: referenceImage.dataUrl,
-            strength: 0.75,
-            num_inference_steps: steps,
-            guidance_scale: 3.5,
-            num_images: 1,
+            image_size: aspectOpt.falImageSize,
             enable_safety_checker: false,
             output_format: 'png',
           }
@@ -908,6 +954,7 @@ async function sendImageWithModel(
             enable_safety_checker: false,
             output_format: 'png',
           };
+    };
 
     let response: Response;
     try {
@@ -915,14 +962,14 @@ async function sendImageWithModel(
         method: 'POST',
         headers,
         signal,
-        body: JSON.stringify(makeFalBody(28)),
+        body: JSON.stringify(makeFalBody(defaultSteps, isMinimalFalSchema)),
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       throw classifyNetworkError(err, provider, modelId);
     }
 
-    // Some fast models like flux/schnell cap num_inference_steps (e.g. <= 12); retry once with 4 steps
+    // Retry cleanly on schema parameter mismatch (e.g. step cap or extra fields on flux-pro/kontext)
     if (!response.ok && (response.status === 422 || response.status === 400)) {
       const body = await parseApiErrorBody(response);
       if (/num_inference_steps|less_than_equal|max.*step/i.test(body.rawMessage)) {
@@ -931,7 +978,19 @@ async function sendImageWithModel(
             method: 'POST',
             headers,
             signal,
-            body: JSON.stringify(makeFalBody(4)),
+            body: JSON.stringify(makeFalBody(4, false)),
+          });
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          throw classifyNetworkError(err, provider, modelId);
+        }
+      } else if (!isMinimalFalSchema && /extra_forbidden|unexpected|validation|guidance_scale|strength|image_size/i.test(body.rawMessage)) {
+        try {
+          response = await fetch(url, {
+            method: 'POST',
+            headers,
+            signal,
+            body: JSON.stringify(makeFalBody(defaultSteps, true)),
           });
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
@@ -984,46 +1043,65 @@ async function sendImageWithModel(
     );
   }
 
-  // 0B. Venice AI (uncensored open-weight FLUX / SDXL image generation)
+  // 0B. Venice AI (native /image/generate with safe_mode: false, fallback to /images/generations)
   if (provider.id === 'venice') {
-    const url = `${provider.baseUrl}/images/generations`;
     const headers = buildHeaders(provider);
-    const bodyWithSize = {
-      model: modelId,
-      prompt,
-      safe_mode: false,
-      return_binary: false,
-      size: `${aspectOpt.width}x${aspectOpt.height}`,
-    };
-    const minimalBody = {
-      model: modelId,
-      prompt,
-      safe_mode: false,
-      return_binary: false,
-    };
+    const nativeUrl = `${provider.baseUrl}/image/generate`;
+    const compatUrl = `${provider.baseUrl}/images/generations`;
 
     let response: Response;
     try {
-      response = await fetch(url, {
+      response = await fetch(nativeUrl, {
         method: 'POST',
         headers,
         signal,
-        body: JSON.stringify(bodyWithSize),
+        body: JSON.stringify({
+          model: modelId,
+          prompt,
+          width: aspectOpt.width,
+          height: aspectOpt.height,
+          safe_mode: false,
+          return_binary: false,
+          hide_watermark: true,
+        }),
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       throw classifyNetworkError(err, provider, modelId);
     }
 
-    if (!response.ok && (response.status === 400 || response.status === 422)) {
+    // Fallback to OpenAI-compatible /images/generations if native /image/generate is unavailable
+    if (!response.ok && (response.status === 404 || response.status === 405)) {
+      try {
+        response = await fetch(compatUrl, {
+          method: 'POST',
+          headers,
+          signal,
+          body: JSON.stringify({
+            model: modelId,
+            prompt,
+            safe_mode: false,
+            return_binary: false,
+          }),
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        throw classifyNetworkError(err, provider, modelId);
+      }
+    } else if (!response.ok && (response.status === 400 || response.status === 422)) {
       const body = await parseApiErrorBody(response);
-      if (/size|dimension|width|height/i.test(body.rawMessage)) {
+      if (/width|height|dimension|size|hide_watermark/i.test(body.rawMessage)) {
         try {
-          response = await fetch(url, {
+          response = await fetch(nativeUrl, {
             method: 'POST',
             headers,
             signal,
-            body: JSON.stringify(minimalBody),
+            body: JSON.stringify({
+              model: modelId,
+              prompt,
+              safe_mode: false,
+              return_binary: false,
+            }),
           });
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') throw err;
@@ -1106,7 +1184,7 @@ async function sendImageWithModel(
           signal,
           body: JSON.stringify({
             instances: [{ prompt }],
-            parameters: { sampleCount: 1 },
+            parameters: { sampleCount: 1, aspectRatio },
           }),
         });
       } catch (err) {
@@ -1166,6 +1244,7 @@ async function sendImageWithModel(
     }
 
     // Standard Gemini image generation & image editing via :generateContent
+    // Always request ['TEXT', 'IMAGE'] since Gemini image models require both modalities
     const url = `${provider.baseUrl}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(provider.apiKey.trim())}`;
     const geminiParts: Array<Record<string, unknown>> = [];
     if (referenceImage) {
@@ -1179,22 +1258,56 @@ async function sendImageWithModel(
     }
     geminiParts.push({ text: prompt });
 
+    const makeGeminiImageBody = (withAspectConfig: boolean) => ({
+      contents: [{ parts: geminiParts }],
+      generationConfig: withAspectConfig
+        ? {
+            responseModalities: ['TEXT', 'IMAGE'],
+            imageConfig: { aspectRatio },
+          }
+        : {
+            responseModalities: ['TEXT', 'IMAGE'],
+          },
+    });
+
     let response: Response;
     try {
       response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal,
-        body: JSON.stringify({
-          contents: [{ parts: geminiParts }],
-          generationConfig: {
-            responseModalities: referenceImage ? ['IMAGE', 'TEXT'] : ['IMAGE'],
-          },
-        }),
+        body: JSON.stringify(makeGeminiImageBody(true)),
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       throw classifyNetworkError(err, provider, modelId);
+    }
+
+    // Older Gemini preview models may not recognize imageConfig; retry once without imageConfig
+    if (!response.ok && response.status === 400) {
+      const body = await parseApiErrorBody(response);
+      if (/imageConfig|aspectRatio|Unknown name/i.test(body.rawMessage)) {
+        try {
+          response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal,
+            body: JSON.stringify(makeGeminiImageBody(false)),
+          });
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          throw classifyNetworkError(err, provider, modelId);
+        }
+      } else {
+        const { info, shouldFallback } = classifyHttpDiagnostic({
+          status: response.status,
+          body,
+          provider,
+          modelId,
+          kind: 'image',
+        });
+        throw new ProviderDiagnosticError(info, shouldFallback);
+      }
     }
 
     if (!response.ok) {
@@ -1301,8 +1414,9 @@ async function sendImageWithModel(
         const firstImg = message.images[0];
         const imgUrl = firstImg?.image_url?.url || firstImg?.url;
         if (typeof imgUrl === 'string' && imgUrl) {
+          const permanentUrl = await fetchImageUrlAsBase64(imgUrl, signal);
           return {
-            imageDataUrl: imgUrl,
+            imageDataUrl: permanentUrl,
             caption: typeof message.content === 'string' ? message.content.trim() : undefined,
           };
         }
@@ -1313,7 +1427,10 @@ async function sendImageWithModel(
         );
         if (dataUriMatch) return { imageDataUrl: dataUriMatch[0] };
         const mdUrlMatch = message.content.match(/!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/);
-        if (mdUrlMatch) return { imageDataUrl: mdUrlMatch[1] };
+        if (mdUrlMatch) {
+          const permanentUrl = await fetchImageUrlAsBase64(mdUrlMatch[1], signal);
+          return { imageDataUrl: permanentUrl };
+        }
       }
     } else {
       const body = await parseApiErrorBody(response);
@@ -1372,6 +1489,32 @@ async function sendImageWithModel(
   // 3. Grok / OpenAI (and OpenRouter fallback): POST /images/generations
   const url = `${provider.baseUrl}/images/generations`;
   const headers = buildHeaders(provider);
+  const isGptImage = /gpt-image/i.test(modelId);
+  const isDalle3 = /dall-e-3/i.test(modelId);
+
+  const initialPayload: Record<string, unknown> = {
+    model: modelId,
+    prompt,
+    n: 1,
+  };
+  if (!isGptImage) {
+    initialPayload.response_format = 'b64_json';
+  }
+  if (isGptImage) {
+    initialPayload.size =
+      aspectRatio === '3:4' || aspectRatio === '9:16'
+        ? '1024x1536'
+        : aspectRatio === '4:3' || aspectRatio === '16:9'
+          ? '1536x1024'
+          : '1024x1024';
+  } else if (isDalle3) {
+    initialPayload.size =
+      aspectRatio === '3:4' || aspectRatio === '9:16'
+        ? '1024x1792'
+        : aspectRatio === '4:3' || aspectRatio === '16:9'
+          ? '1792x1024'
+          : '1024x1024';
+  }
 
   let response: Response;
   try {
@@ -1379,12 +1522,7 @@ async function sendImageWithModel(
       method: 'POST',
       headers,
       signal,
-      body: JSON.stringify({
-        model: modelId,
-        prompt,
-        n: 1,
-        response_format: 'b64_json',
-      }),
+      body: JSON.stringify(initialPayload),
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
@@ -1393,7 +1531,7 @@ async function sendImageWithModel(
 
   if (!response.ok && response.status === 400) {
     const body = await parseApiErrorBody(response);
-    if (/response_format|unknown parameter/i.test(body.rawMessage)) {
+    if (/response_format|unknown parameter|size|not supported/i.test(body.rawMessage)) {
       try {
         response = await fetch(url, {
           method: 'POST',

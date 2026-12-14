@@ -168,7 +168,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             : 'Nhắn tin, dán ảnh hoặc mô tả ảnh muốn vẽ...';
 
   return (
-    <div className="shrink-0 bg-gradient-to-t from-white via-white to-white/0 dark:from-zinc-900 dark:via-zinc-900 dark:to-zinc-900/0 px-3 sm:px-6 pb-4 pt-2">
+    <div className="shrink-0 bg-gradient-to-t from-white via-white to-white/0 dark:from-zinc-900 dark:via-zinc-900 dark:to-zinc-900/0 px-3 sm:px-6 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2">
       <div className="mx-auto w-full max-w-3xl">
         <div className="rounded-3xl border border-zinc-200/90 dark:border-zinc-700/80 bg-zinc-50 dark:bg-zinc-800/85 shadow-sm focus-within:border-zinc-400 dark:focus-within:border-zinc-500 transition-colors">
           {/* Compact Horizontal Attachment Preview Strip */}

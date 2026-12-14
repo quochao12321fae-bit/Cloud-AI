@@ -30,7 +30,7 @@ export function needsModelScan(provider: ProviderConfig): boolean {
 }
 
 const EXCLUDED_NON_CHAT_REGEX =
-  /(?:^|[-/_])(embed|embedding|text-embedding|whisper|tts|audio|speech|transcribe|transcription|moderation|realtime|babbage|davinci|curie|ada|rerank|veo|sora|aqa|tuning|bisociat|computer-use|search-preview)(?:$|[-/_0-9.])/i;
+  /(?:^|[-/_])(embed|embedding|text-embedding|whisper|tts|audio|speech|transcribe|transcription|moderation|realtime|babbage|davinci|curie|ada|rerank|veo|sora|aqa|tuning|bisociat|computer-use|search-preview|robotics|native-audio|dialog|live|lyria|chirp|bison|gecko|gemini-1\.0|pro-vision)(?:$|[-/_0-9.])/i;
 
 const IMAGE_MODEL_REGEX =
   /(?:imagen|nano-banana|banana|imagine|dall-e|gpt-image|flux|stable-diffusion|sdxl|sd3|recraft|ideogram|midjourney|seedream|imagen-|-image(?:$|[-/_0-9.])|\/image)/i;
