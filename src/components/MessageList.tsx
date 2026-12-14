@@ -638,7 +638,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   if (messages.length === 0 && !isGenerating) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-4 pb-16 text-center">
-        <div className="mb-5 overflow-hidden rounded-2xl shadow-md ring-1 ring-black/10 dark:ring-white/10 bg-[#0d0b18]">
+        <div className="mb-5 overflow-hidden rounded-2xl shadow-md ring-1 ring-black/10 dark:ring-white/10 bg-[#0a0a0a]">
           <img
             src="./icons/icon-192.png"
             alt="Lumina AI"

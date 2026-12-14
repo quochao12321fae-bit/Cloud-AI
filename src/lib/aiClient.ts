@@ -2,10 +2,12 @@ import type {
   AttemptTraceEntry,
   ChatMessage,
   DiagnosticErrorInfo,
-  ErrorCategory,
+  ImageAspectRatio,
   InputMode,
   ProviderConfig,
+  ProviderId,
 } from '../types';
+import { ASPECT_RATIO_OPTIONS } from './providers';
 import {
   applyDiscoveryToProvider,
   discoverProviderModels,
@@ -25,6 +27,7 @@ export interface ExecutionResult {
   imageDataUrl?: string;
   imagePrompt?: string;
   modelId: string;
+  effectiveProviderId: ProviderId;
   fellBack: boolean;
   fallbackFromModel?: string;
   attemptTrace: AttemptTraceEntry[];
@@ -71,7 +74,9 @@ function buildHeaders(provider: ProviderConfig): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (provider.id !== 'gemini') {
+  if (provider.id === 'fal') {
+    headers['Authorization'] = `Key ${provider.apiKey.trim()}`;
+  } else if (provider.id !== 'gemini') {
     headers['Authorization'] = `Bearer ${provider.apiKey.trim()}`;
   }
   if (provider.id === 'openrouter') {
@@ -81,6 +86,60 @@ function buildHeaders(provider: ProviderConfig): Record<string, string> {
     headers['X-Title'] = 'Lumina AI';
   }
   return headers;
+}
+
+function getAspectOption(aspectRatio: ImageAspectRatio) {
+  return (
+    ASPECT_RATIO_OPTIONS.find((opt) => opt.id === aspectRatio) || ASPECT_RATIO_OPTIONS[0]
+  );
+}
+
+/**
+ * Fetches a remote image URL as a Blob and encodes it to a permanent Base64 data URL for offline IndexedDB storage.
+ */
+async function fetchImageUrlAsBase64(url: string, signal?: AbortSignal): Promise<string> {
+  if (!url || url.startsWith('data:')) return url;
+  try {
+    const res = await fetch(url, { mode: 'cors', signal });
+    if (!res.ok) return url;
+    const blob = await res.blob();
+    return await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+          resolve(reader.result);
+        } else {
+          resolve(url);
+        }
+      };
+      reader.onerror = () => resolve(url);
+      reader.readAsDataURL(blob);
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return url;
+  }
+}
+
+const CHAT_FALLBACK_PROVIDER_ORDER: ProviderId[] = [
+  'gemini',
+  'grok',
+  'venice',
+  'openai',
+  'openrouter',
+];
+
+function findConfiguredChatProvider(
+  allProviders?: Record<ProviderId, ProviderConfig>
+): ProviderConfig | null {
+  if (!allProviders) return null;
+  for (const id of CHAT_FALLBACK_PROVIDER_ORDER) {
+    const candidate = allProviders[id];
+    if (candidate && !candidate.imageOnly && candidate.apiKey.trim()) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 interface ParsedApiErrorBody {
@@ -721,8 +780,209 @@ async function sendImageWithModel(
   prompt: string,
   provider: ProviderConfig,
   modelId: string,
+  aspectRatio: ImageAspectRatio,
   signal?: AbortSignal
 ): Promise<{ imageDataUrl: string; caption?: string }> {
+  const aspectOpt = getAspectOption(aspectRatio);
+
+  // 0A. Fal.ai (FLUX uncensored open-weight image generation)
+  if (provider.id === 'fal') {
+    const cleanModelPath = modelId.replace(/^\/+/, '');
+    const url = `${provider.baseUrl}/${cleanModelPath}`;
+    const headers = buildHeaders(provider);
+    const makeFalBody = (steps: number) => ({
+      prompt,
+      image_size: aspectOpt.falImageSize,
+      num_inference_steps: steps,
+      guidance_scale: 3.5,
+      num_images: 1,
+      enable_safety_checker: false,
+      output_format: 'png',
+    });
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        signal,
+        body: JSON.stringify(makeFalBody(28)),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      throw classifyNetworkError(err, provider, modelId);
+    }
+
+    // Some fast models like flux/schnell cap num_inference_steps (e.g. <= 12); retry once with 4 steps
+    if (!response.ok && (response.status === 422 || response.status === 400)) {
+      const body = await parseApiErrorBody(response);
+      if (/num_inference_steps|less_than_equal|max.*step/i.test(body.rawMessage)) {
+        try {
+          response = await fetch(url, {
+            method: 'POST',
+            headers,
+            signal,
+            body: JSON.stringify(makeFalBody(4)),
+          });
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          throw classifyNetworkError(err, provider, modelId);
+        }
+      } else {
+        const { info, shouldFallback } = classifyHttpDiagnostic({
+          status: response.status,
+          body,
+          provider,
+          modelId,
+          kind: 'image',
+        });
+        throw new ProviderDiagnosticError(info, shouldFallback);
+      }
+    }
+
+    if (!response.ok) {
+      const body = await parseApiErrorBody(response);
+      const { info, shouldFallback } = classifyHttpDiagnostic({
+        status: response.status,
+        body,
+        provider,
+        modelId,
+        kind: 'image',
+      });
+      throw new ProviderDiagnosticError(info, shouldFallback);
+    }
+
+    const data = await response.json();
+    const firstImage = Array.isArray(data?.images) ? data.images[0] : data?.image;
+    const rawUrl = typeof firstImage?.url === 'string' ? firstImage.url : '';
+    if (rawUrl) {
+      const base64DataUrl = await fetchImageUrlAsBase64(rawUrl, signal);
+      return { imageDataUrl: base64DataUrl };
+    }
+
+    throw new ProviderDiagnosticError(
+      {
+        category: 'unknown',
+        title: `Không nhận được ảnh từ ${provider.shortName}`,
+        explanation: 'API Fal.ai đã phản hồi nhưng không chứa đường dẫn hình ảnh hợp lệ.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: 200,
+        rawMessage: JSON.stringify(data).slice(0, 400),
+        attempts: [],
+      },
+      true
+    );
+  }
+
+  // 0B. Venice AI (uncensored open-weight FLUX / SDXL image generation)
+  if (provider.id === 'venice') {
+    const url = `${provider.baseUrl}/images/generations`;
+    const headers = buildHeaders(provider);
+    const bodyWithSize = {
+      model: modelId,
+      prompt,
+      safe_mode: false,
+      return_binary: false,
+      size: `${aspectOpt.width}x${aspectOpt.height}`,
+    };
+    const minimalBody = {
+      model: modelId,
+      prompt,
+      safe_mode: false,
+      return_binary: false,
+    };
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        signal,
+        body: JSON.stringify(bodyWithSize),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      throw classifyNetworkError(err, provider, modelId);
+    }
+
+    if (!response.ok && (response.status === 400 || response.status === 422)) {
+      const body = await parseApiErrorBody(response);
+      if (/size|dimension|width|height/i.test(body.rawMessage)) {
+        try {
+          response = await fetch(url, {
+            method: 'POST',
+            headers,
+            signal,
+            body: JSON.stringify(minimalBody),
+          });
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+          throw classifyNetworkError(err, provider, modelId);
+        }
+      } else {
+        const { info, shouldFallback } = classifyHttpDiagnostic({
+          status: response.status,
+          body,
+          provider,
+          modelId,
+          kind: 'image',
+        });
+        throw new ProviderDiagnosticError(info, shouldFallback);
+      }
+    }
+
+    if (!response.ok) {
+      const body = await parseApiErrorBody(response);
+      const { info, shouldFallback } = classifyHttpDiagnostic({
+        status: response.status,
+        body,
+        provider,
+        modelId,
+        kind: 'image',
+      });
+      throw new ProviderDiagnosticError(info, shouldFallback);
+    }
+
+    const data = await response.json();
+    const item = Array.isArray(data?.data) ? data.data[0] : null;
+    if (item?.b64_json && typeof item.b64_json === 'string') {
+      const raw = item.b64_json;
+      return {
+        imageDataUrl: raw.startsWith('data:image/') ? raw : `data:image/png;base64,${raw}`,
+        caption: item.revised_prompt,
+      };
+    }
+    if (item?.url && typeof item.url === 'string') {
+      const base64DataUrl = await fetchImageUrlAsBase64(item.url, signal);
+      return { imageDataUrl: base64DataUrl, caption: item.revised_prompt };
+    }
+    if (Array.isArray(data?.images) && typeof data.images[0] === 'string' && data.images[0]) {
+      const raw = data.images[0];
+      if (raw.startsWith('http://') || raw.startsWith('https://')) {
+        const base64DataUrl = await fetchImageUrlAsBase64(raw, signal);
+        return { imageDataUrl: base64DataUrl };
+      }
+      return {
+        imageDataUrl: raw.startsWith('data:image/') ? raw : `data:image/png;base64,${raw}`,
+      };
+    }
+
+    throw new ProviderDiagnosticError(
+      {
+        category: 'unknown',
+        title: `Không nhận được dữ liệu hình ảnh từ ${provider.shortName}`,
+        explanation: 'Venice AI đã phản hồi nhưng không chứa ảnh Base64 hoặc URL hợp lệ.',
+        providerName: provider.name,
+        modelId,
+        httpStatus: 200,
+        rawMessage: JSON.stringify(data).slice(0, 400),
+        attempts: [],
+      },
+      true
+    );
+  }
+
   // 1. Google Gemini Image Generation (supports both :generateContent & Imagen :predict)
   if (provider.id === 'gemini') {
     const isImagenPredict = modelId.toLowerCase().startsWith('imagen');
@@ -1012,7 +1272,8 @@ async function sendImageWithModel(
     };
   }
   if (item?.url && typeof item.url === 'string') {
-    return { imageDataUrl: item.url, caption: item.revised_prompt };
+    const base64DataUrl = await fetchImageUrlAsBase64(item.url, signal);
+    return { imageDataUrl: base64DataUrl, caption: item.revised_prompt };
   }
 
   throw new ProviderDiagnosticError(
@@ -1051,42 +1312,31 @@ function summarizeShortReason(info: DiagnosticErrorInfo): string {
 }
 
 /**
- * Orchestrates auto-discovery (if unscanned), intent routing, and automatic high-to-low tiered fallback
- * with strict anti-waste safety stopping and full attempt tracing.
+ * Orchestrates auto-discovery (if unscanned), smart Fal.ai routing, intent routing,
+ * and automatic high-to-low tiered fallback with strict anti-waste safety stopping.
  */
 export async function executeUserPrompt(params: {
   userInput: string;
   mode: InputMode;
+  aspectRatio: ImageAspectRatio;
   historyWithUserMessage: ChatMessage[];
   provider: ProviderConfig;
+  allProviders?: Record<ProviderId, ProviderConfig>;
   signal?: AbortSignal;
   onStatusChange?: (label: string) => void;
-  onModelsDiscovered?: (discovery: DiscoveryResult) => void;
+  onModelsDiscovered?: (providerId: ProviderId, discovery: DiscoveryResult) => void;
 }): Promise<ExecutionResult> {
   const {
     userInput,
     mode,
+    aspectRatio,
     historyWithUserMessage,
     provider,
+    allProviders,
     signal,
     onStatusChange,
     onModelsDiscovered,
   } = params;
-
-  if (!provider.apiKey.trim()) {
-    throw new ProviderDiagnosticError(
-      {
-        category: 'auth',
-        title: `Chưa có API Key cho ${provider.name}`,
-        explanation:
-          'Vui lòng mở "Cài đặt & Sao lưu", dán API Key của bạn để hệ thống tự nhận diện nhà cung cấp và quét danh sách model khả dụng.',
-        providerName: provider.name,
-        rawMessage: 'Missing API Key',
-        attempts: [],
-      },
-      false
-    );
-  }
 
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     throw new ProviderDiagnosticError(
@@ -1103,25 +1353,73 @@ export async function executeUserPrompt(params: {
     );
   }
 
-  // Step 0: If key has never been scanned (or changed), run a quick model scan first
+  // Smart Chat Routing when Fal.ai (image-only provider) is active and user selects Chat mode
   let effectiveProvider = provider;
-  if (needsModelScan(provider)) {
+  if (provider.imageOnly && mode === 'chat') {
+    const chatHelper = findConfiguredChatProvider(allProviders);
+    if (chatHelper) {
+      effectiveProvider = chatHelper;
+      onStatusChange?.(`Đang chuyển chat sang ${chatHelper.shortName}...`);
+    } else {
+      throw new ProviderDiagnosticError(
+        {
+          category: 'model_unavailable',
+          title: `${provider.name} chỉ hỗ trợ tạo hình ảnh`,
+          explanation:
+            'Fal.ai là nhà cung cấp chuyên tạo ảnh (FLUX) và không hỗ trợ trả lời văn bản. Hãy chuyển chế độ sang "Auto" hoặc "Tạo ảnh", hoặc thêm API Key Gemini / Grok / Venice trong Cài đặt để tự động điều phối phần trò chuyện.',
+          providerName: provider.name,
+          rawMessage: 'Fal.ai is an image-only provider and no chat provider key is configured.',
+          attempts: [],
+        },
+        false
+      );
+    }
+  }
+
+  if (!effectiveProvider.apiKey.trim()) {
+    throw new ProviderDiagnosticError(
+      {
+        category: 'auth',
+        title: `Chưa có API Key cho ${effectiveProvider.name}`,
+        explanation:
+          'Vui lòng mở "Cài đặt & Sao lưu", dán API Key của bạn để hệ thống tự nhận diện nhà cung cấp và cấu hình model.',
+        providerName: effectiveProvider.name,
+        rawMessage: 'Missing API Key',
+        attempts: [],
+      },
+      false
+    );
+  }
+
+  // Step 0: If key has never been scanned (or changed), run a quick model scan first
+  if (needsModelScan(effectiveProvider)) {
     try {
       onStatusChange?.('Đang quét model khả dụng...');
-      const discovery = await discoverProviderModels(provider, signal);
-      effectiveProvider = applyDiscoveryToProvider(provider, discovery);
-      onModelsDiscovered?.(discovery);
+      const discovery = await discoverProviderModels(effectiveProvider, signal);
+      effectiveProvider = applyDiscoveryToProvider(effectiveProvider, discovery);
+      onModelsDiscovered?.(effectiveProvider.id, discovery);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       // Non-fatal: continue gracefully using default tier fallback list
     }
   }
 
-  // Step 1: Determine intent (Auto / Chat / Image)
+  // Step 1: Determine intent (Auto / Chat / Image) + Vietnamese->English prompt translation
   let finalIntent: 'chat' | 'image' = mode === 'image' ? 'image' : 'chat';
   let imagePrompt = userInput.trim();
 
-  if (mode === 'auto') {
+  if (effectiveProvider.imageOnly) {
+    // Fal.ai in Auto or Image mode always generates images directly
+    finalIntent = 'image';
+    const stripped = checkFastImagePrefix(userInput).cleanedPrompt;
+    const translator = findConfiguredChatProvider(allProviders);
+    if (translator && /[^\x00-\x7F]/.test(stripped)) {
+      onStatusChange?.(`Đang dịch prompt sang tiếng Anh (${translator.shortName})...`);
+      imagePrompt = await translateImagePromptIfNeeded(stripped, translator, signal);
+    } else {
+      imagePrompt = stripped;
+    }
+  } else if (mode === 'auto') {
     const isFastImg = checkFastImagePrefix(userInput).matched;
     onStatusChange?.(isFastImg ? 'Đang chuẩn bị tạo ảnh...' : 'Đang phân tích yêu cầu...');
     const decision = await routeAutoIntent(userInput, effectiveProvider, signal);
@@ -1156,6 +1454,7 @@ export async function executeUserPrompt(params: {
           imagePrompt,
           effectiveProvider,
           modelId,
+          aspectRatio,
           signal
         );
         attempts.push({
@@ -1169,6 +1468,7 @@ export async function executeUserPrompt(params: {
           imageDataUrl,
           imagePrompt,
           modelId,
+          effectiveProviderId: effectiveProvider.id,
           fellBack: isFallbackAttempt,
           fallbackFromModel: isFallbackAttempt ? modelQueue[0] : undefined,
           attemptTrace: attempts,
@@ -1190,6 +1490,7 @@ export async function executeUserPrompt(params: {
         intent: 'chat',
         text: replyText,
         modelId,
+        effectiveProviderId: effectiveProvider.id,
         fellBack: isFallbackAttempt,
         fallbackFromModel: isFallbackAttempt ? modelQueue[0] : undefined,
         attemptTrace: attempts,
@@ -1215,7 +1516,6 @@ export async function executeUserPrompt(params: {
         if (!err.shouldFallback) {
           throw new ProviderDiagnosticError(lastDiagnostic, false);
         }
-        // Otherwise continue stepping down to the next lower-tier model!
       } else {
         const raw = err instanceof Error ? err.message : String(err);
         attempts.push({
@@ -1237,7 +1537,6 @@ export async function executeUserPrompt(params: {
     }
   }
 
-  // All models in the tiered queue failed
   if (lastDiagnostic) {
     throw new ProviderDiagnosticError(
       {
@@ -1256,7 +1555,8 @@ export async function executeUserPrompt(params: {
     {
       category: 'model_unavailable',
       title: `Không tìm thấy model khả dụng cho ${effectiveProvider.shortName}`,
-      explanation: 'Hãy mở Cài đặt & Sao lưu và nhấn "Quét model" để cập nhật danh sách model của khóa API.',
+      explanation:
+        'Hãy mở Cài đặt & Sao lưu để kiểm tra lại khóa API hoặc chọn model tạo ảnh phù hợp.',
       providerName: effectiveProvider.name,
       rawMessage: 'Empty model queue',
       attempts,

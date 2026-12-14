@@ -114,7 +114,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                         )}
                       </div>
                       <div className="mt-0.5 text-xs font-mono text-zinc-500 dark:text-zinc-400 truncate">
-                        {provider.chatModel}
+                        {provider.imageOnly ? `${provider.imageModel} · Tạo ảnh` : provider.chatModel}
                       </div>
                     </div>
                     {isSelected && (

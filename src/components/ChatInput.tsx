@@ -1,13 +1,18 @@
-import React, { useEffect, useRef } from 'react';
-import { ArrowUp, Square } from 'lucide-react';
-import type { InputMode } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowUp, Check, ChevronDown, Ratio, Square } from 'lucide-react';
+import type { ImageAspectRatio, InputMode, ProviderId } from '../types';
+import { ASPECT_RATIO_OPTIONS } from '../lib/providers';
+import { checkFastImagePrefix } from '../lib/aiClient';
 
 interface ChatInputProps {
   value: string;
   mode: InputMode;
+  aspectRatio: ImageAspectRatio;
+  activeProviderId: ProviderId;
   isGenerating: boolean;
   onChange: (value: string) => void;
   onChangeMode: (mode: InputMode) => void;
+  onChangeAspectRatio: (ratio: ImageAspectRatio) => void;
   onSubmit: () => void;
   onAbort: () => void;
 }
@@ -21,13 +26,18 @@ const MODE_OPTIONS: Array<{ id: InputMode; label: string }> = [
 export const ChatInput: React.FC<ChatInputProps> = ({
   value,
   mode,
+  aspectRatio,
+  activeProviderId,
   isGenerating,
   onChange,
   onChangeMode,
+  onChangeAspectRatio,
   onSubmit,
   onAbort,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const ratioMenuRef = useRef<HTMLDivElement>(null);
+  const [ratioMenuOpen, setRatioMenuOpen] = useState(false);
 
   // Auto-expand textarea cleanly up to 180px
   useEffect(() => {
@@ -36,6 +46,25 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [value]);
+
+  // Close aspect ratio menu on outside click or Escape
+  useEffect(() => {
+    if (!ratioMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (ratioMenuRef.current && !ratioMenuRef.current.contains(e.target as Node)) {
+        setRatioMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRatioMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [ratioMenuOpen]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -46,12 +75,22 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     }
   };
 
+  const showAspectRatio =
+    mode === 'image' ||
+    (activeProviderId === 'fal' && mode !== 'chat') ||
+    (mode === 'auto' && checkFastImagePrefix(value).matched);
+
+  const activeRatioObj =
+    ASPECT_RATIO_OPTIONS.find((opt) => opt.id === aspectRatio) || ASPECT_RATIO_OPTIONS[0];
+
   const placeholder =
-    mode === 'image'
-      ? 'Mô tả hình ảnh bạn muốn tạo...'
-      : mode === 'chat'
-        ? 'Nhập tin nhắn...'
-        : 'Nhắn tin hoặc mô tả ảnh muốn vẽ...';
+    activeProviderId === 'fal' && mode !== 'chat'
+      ? 'Mô tả hình ảnh muốn tạo bằng Fal.ai (FLUX)...'
+      : mode === 'image'
+        ? 'Mô tả hình ảnh bạn muốn tạo...'
+        : mode === 'chat'
+          ? 'Nhập tin nhắn...'
+          : 'Nhắn tin hoặc mô tả ảnh muốn vẽ...';
 
   const canSend = Boolean(value.trim()) && !isGenerating;
 
@@ -71,31 +110,88 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           />
 
           <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-            {/* Compact Mode segmented pill */}
-            <div
-              role="radiogroup"
-              aria-label="Chế độ xử lý"
-              className="inline-flex items-center rounded-full bg-zinc-200/75 dark:bg-zinc-900/75 p-0.5"
-            >
-              {MODE_OPTIONS.map((opt) => {
-                const active = mode === opt.id;
-                return (
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              {/* Compact Mode segmented pill */}
+              <div
+                role="radiogroup"
+                aria-label="Chế độ xử lý"
+                className="inline-flex items-center rounded-full bg-zinc-200/75 dark:bg-zinc-900/75 p-0.5"
+              >
+                {MODE_OPTIONS.map((opt) => {
+                  const active = mode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => onChangeMode(opt.id)}
+                      className={`rounded-full px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-white dark:bg-zinc-700 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                          : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Compact Aspect Ratio selector when generating images */}
+              {showAspectRatio && (
+                <div className="relative" ref={ratioMenuRef}>
                   <button
-                    key={opt.id}
                     type="button"
-                    role="radio"
-                    aria-checked={active}
-                    onClick={() => onChangeMode(opt.id)}
-                    className={`rounded-full px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      active
-                        ? 'bg-white dark:bg-zinc-700 text-zinc-900 dark:text-zinc-100 shadow-xs'
-                        : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200'
-                    }`}
+                    onClick={() => setRatioMenuOpen((prev) => !prev)}
+                    aria-haspopup="listbox"
+                    aria-expanded={ratioMenuOpen}
+                    aria-label="Chọn tỷ lệ khung hình ảnh"
+                    title={`Tỷ lệ ảnh: ${activeRatioObj.label}`}
+                    className="inline-flex h-7 items-center gap-1 rounded-full border border-zinc-200/90 dark:border-zinc-700 bg-white dark:bg-zinc-900/80 px-2.5 text-xs font-medium text-zinc-700 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-100 transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    {opt.label}
+                    <Ratio className="h-3.5 w-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />
+                    <span className="font-mono text-[11px]">{activeRatioObj.shortLabel}</span>
+                    <ChevronDown
+                      className={`h-3 w-3 text-zinc-400 transition-transform duration-150 ${
+                        ratioMenuOpen ? 'rotate-180' : ''
+                      }`}
+                    />
                   </button>
-                );
-              })}
+
+                  {ratioMenuOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Tỷ lệ khung hình ảnh"
+                      className="absolute bottom-full left-0 mb-1.5 w-40 rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-1 shadow-xl shadow-black/10 dark:shadow-black/40 z-30"
+                    >
+                      {ASPECT_RATIO_OPTIONS.map((opt) => {
+                        const selected = opt.id === aspectRatio;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            onClick={() => {
+                              onChangeAspectRatio(opt.id);
+                              setRatioMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-zinc-100 dark:bg-zinc-800 font-medium text-zinc-900 dark:text-zinc-100'
+                                : 'text-zinc-600 hover:bg-zinc-50 dark:text-zinc-300 dark:hover:bg-zinc-800/60'
+                            }`}
+                          >
+                            <span>{opt.label}</span>
+                            {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Send / Abort button */}

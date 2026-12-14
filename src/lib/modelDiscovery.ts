@@ -20,6 +20,7 @@ export function getKeyFingerprint(apiKey: string): string {
 }
 
 export function needsModelScan(provider: ProviderConfig): boolean {
+  if (provider.id === 'fal') return false;
   const key = provider.apiKey.trim();
   if (!key) return false;
   const fp = getKeyFingerprint(key);
@@ -188,6 +189,33 @@ function rankOpenRouterImageModel(id: string): number {
   return 550;
 }
 
+function rankVeniceChatModel(id: string): number {
+  const lower = id.toLowerCase();
+  if (lower === 'llama-3.3-70b') return 1000;
+  if (lower.includes('405b') || lower.includes('deepseek-r1') || lower.includes('qwen-2.5-vl')) return 920;
+  if (lower.includes('70b') || lower.includes('72b') || lower.includes('mistral-31')) return 860;
+  if (lower.includes('32b') || lower.includes('24b')) return 760;
+  return 600 + Math.round(extractVersionScore(lower));
+}
+
+function rankVeniceImageModel(id: string): number {
+  const lower = id.toLowerCase();
+  if (lower === 'flux-dev' || lower === 'flux-dev-uncensored') return 1000;
+  if (lower === 'fluently-xl') return 920;
+  if (lower.includes('flux')) return 880;
+  if (lower.includes('xl') || lower.includes('sdxl') || lower.includes('pony') || lower.includes('lustify')) return 800;
+  return 650;
+}
+
+function rankFalImageModel(id: string): number {
+  const lower = id.toLowerCase();
+  if (lower === 'fal-ai/flux/dev') return 1000;
+  if (lower === 'fal-ai/flux-pro/v1.1') return 960;
+  if (lower === 'fal-ai/flux/schnell') return 900;
+  if (lower.includes('flux')) return 850;
+  return 700;
+}
+
 export function scoreModel(providerId: ProviderId, modelId: string, kind: 'chat' | 'image'): number {
   if (providerId === 'gemini') {
     return kind === 'image' ? rankGeminiImageModel(modelId) : rankGeminiChatModel(modelId);
@@ -197,6 +225,12 @@ export function scoreModel(providerId: ProviderId, modelId: string, kind: 'chat'
   }
   if (providerId === 'openai') {
     return kind === 'image' ? rankOpenAIImageModel(modelId) : rankOpenAIChatModel(modelId);
+  }
+  if (providerId === 'fal') {
+    return kind === 'image' ? rankFalImageModel(modelId) : 0;
+  }
+  if (providerId === 'venice') {
+    return kind === 'image' ? rankVeniceImageModel(modelId) : rankVeniceChatModel(modelId);
   }
   return kind === 'image' ? rankOpenRouterImageModel(modelId) : rankOpenRouterChatModel(modelId);
 }
@@ -325,6 +359,7 @@ async function discoverOpenAICompatibleModels(
   const data = await res.json();
   const list: Array<{
     id?: string;
+    type?: string;
     architecture?: { output_modalities?: string[]; modality?: string };
   }> = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
 
@@ -342,10 +377,14 @@ async function discoverOpenAICompatibleModels(
     const outputModalities = item.architecture?.output_modalities;
     const modalityStr = item.architecture?.modality || '';
     const hasImageModality =
+      item.type === 'image' ||
       (Array.isArray(outputModalities) && outputModalities.includes('image')) ||
       modalityStr.includes('->image');
 
-    const isImage = IMAGE_MODEL_REGEX.test(lower) || hasImageModality;
+    const isImage =
+      IMAGE_MODEL_REGEX.test(lower) ||
+      hasImageModality ||
+      (provider.id === 'venice' && /(?:fluently|pony|lustify|hidream|sd35|wai-illustrious)/i.test(lower));
 
     if (isImage) {
       imageSet.add(id);
@@ -387,10 +426,66 @@ export async function discoverProviderModels(
     throw new Error(`Chưa có API Key cho ${provider.name}.`);
   }
 
-  const { chatIds, imageIds } =
-    provider.id === 'gemini'
-      ? await discoverGeminiModels(provider, signal)
-      : await discoverOpenAICompatibleModels(provider, signal);
+  // Fal.ai does not expose a generic /models list; use curated FLUX presets directly
+  if (provider.id === 'fal') {
+    const presetIds = Array.from(
+      new Set([provider.imageModel, ...DEFAULT_FALLBACK_TIERS.fal.image].filter(Boolean))
+    );
+    const rankedImage: DiscoveredModelEntry[] = presetIds
+      .map((id) => ({
+        id,
+        enabled: true,
+        tierScore: scoreModel('fal', id, 'image'),
+      }))
+      .sort((a, b) => b.tierScore - a.tierScore);
+    return {
+      chatModels: [],
+      imageModels: rankedImage,
+      scannedAt: Date.now(),
+      keyFingerprint: getKeyFingerprint(provider.apiKey),
+    };
+  }
+
+  let chatIds: string[] = [];
+  let imageIds: string[] = [];
+
+  if (provider.id === 'gemini') {
+    const res = await discoverGeminiModels(provider, signal);
+    chatIds = res.chatIds;
+    imageIds = res.imageIds;
+  } else if (provider.id === 'venice') {
+    // Venice exposes /models (chat) and /models?type=image (image models)
+    const [baseRes, imgOnlyRes] = await Promise.allSettled([
+      discoverOpenAICompatibleModels(provider, signal),
+      (async () => {
+        const res = await fetch(`${provider.baseUrl}/models?type=image`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${provider.apiKey.trim()}` },
+          signal,
+        });
+        if (!res.ok) return [] as string[];
+        const data = await res.json();
+        const items: Array<{ id?: string }> = Array.isArray(data?.data) ? data.data : [];
+        return items.map((m) => (typeof m?.id === 'string' ? m.id.trim() : '')).filter(Boolean);
+      })(),
+    ]);
+
+    if (baseRes.status === 'fulfilled') {
+      chatIds = baseRes.value.chatIds;
+      imageIds = [...baseRes.value.imageIds];
+    } else {
+      throw baseRes.reason;
+    }
+
+    if (imgOnlyRes.status === 'fulfilled') {
+      const merged = new Set([...imageIds, ...imgOnlyRes.value]);
+      imageIds = Array.from(merged);
+    }
+  } else {
+    const res = await discoverOpenAICompatibleModels(provider, signal);
+    chatIds = res.chatIds;
+    imageIds = res.imageIds;
+  }
 
   const rankedChat: DiscoveredModelEntry[] = chatIds
     .map((id) => ({

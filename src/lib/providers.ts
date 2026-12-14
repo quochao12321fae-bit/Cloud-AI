@@ -1,11 +1,39 @@
 import type {
   AppSettings,
   DiscoveredModelEntry,
+  ImageAspectRatio,
   ProviderConfig,
   ProviderId,
 } from '../types';
 
-export const PROVIDER_ORDER: ProviderId[] = ['gemini', 'grok', 'openai', 'openrouter'];
+export const PROVIDER_ORDER: ProviderId[] = [
+  'gemini',
+  'grok',
+  'openai',
+  'openrouter',
+  'fal',
+  'venice',
+];
+
+export const ASPECT_RATIO_OPTIONS: Array<{
+  id: ImageAspectRatio;
+  label: string;
+  shortLabel: string;
+  falImageSize: 'square_hd' | 'portrait_4_3' | 'portrait_16_9' | 'landscape_4_3' | 'landscape_16_9';
+  width: number;
+  height: number;
+}> = [
+  { id: '1:1', label: '1:1 Vuông', shortLabel: '1:1', falImageSize: 'square_hd', width: 1024, height: 1024 },
+  { id: '3:4', label: '3:4 Dọc', shortLabel: '3:4', falImageSize: 'portrait_4_3', width: 896, height: 1152 },
+  { id: '9:16', label: '9:16 Dọc', shortLabel: '9:16', falImageSize: 'portrait_16_9', width: 768, height: 1344 },
+  { id: '4:3', label: '4:3 Ngang', shortLabel: '4:3', falImageSize: 'landscape_4_3', width: 1152, height: 896 },
+  { id: '16:9', label: '16:9 Ngang', shortLabel: '16:9', falImageSize: 'landscape_16_9', width: 1344, height: 768 },
+];
+
+export const PROVIDER_IMAGE_PRESETS: Partial<Record<ProviderId, string[]>> = {
+  fal: ['fal-ai/flux/dev', 'fal-ai/flux/schnell', 'fal-ai/flux-pro/v1.1'],
+  venice: ['flux-dev', 'fluently-xl'],
+};
 
 export const DEFAULT_FALLBACK_TIERS: Record<
   ProviderId,
@@ -48,6 +76,14 @@ export const DEFAULT_FALLBACK_TIERS: Record<
   openai: {
     chat: ['gpt-6-luna', 'gpt-5', 'gpt-4.1', 'gpt-4o', 'gpt-4o-mini'],
     image: ['gpt-image-2.5-flare', 'gpt-image-1', 'dall-e-3'],
+  },
+  fal: {
+    chat: [],
+    image: ['fal-ai/flux/dev', 'fal-ai/flux/schnell', 'fal-ai/flux-pro/v1.1'],
+  },
+  venice: {
+    chat: ['llama-3.3-70b', 'llama-3.2-3b'],
+    image: ['flux-dev', 'fluently-xl'],
   },
 };
 
@@ -101,6 +137,31 @@ export function createDefaultProviders(): Record<ProviderId, ProviderConfig> {
       defaultChatModel: 'gpt-6-luna',
       defaultImageModel: 'gpt-image-2.5-flare',
     },
+    fal: {
+      id: 'fal',
+      name: 'Fal.ai (FLUX)',
+      shortName: 'Fal.ai',
+      baseUrl: 'https://fal.run',
+      keyPrefixHint: 'uuid:secret',
+      apiKey: '',
+      chatModel: '',
+      imageModel: 'fal-ai/flux/dev',
+      defaultChatModel: '',
+      defaultImageModel: 'fal-ai/flux/dev',
+      imageOnly: true,
+    },
+    venice: {
+      id: 'venice',
+      name: 'Venice AI',
+      shortName: 'Venice',
+      baseUrl: 'https://api.venice.ai/api/v1',
+      keyPrefixHint: 'Venice Key',
+      apiKey: '',
+      chatModel: 'llama-3.3-70b',
+      imageModel: 'flux-dev',
+      defaultChatModel: 'llama-3.3-70b',
+      defaultImageModel: 'flux-dev',
+    },
   };
 }
 
@@ -119,12 +180,13 @@ export function createDefaultSettings(): AppSettings {
     activeProviderId: 'gemini',
     theme,
     mode: 'auto',
+    aspectRatio: '1:1',
   };
 }
 
 /**
- * Auto-detect AI provider from API key prefix.
- * Order matters: 'sk-or-' (OpenRouter) must be matched before 'sk-' (OpenAI).
+ * Auto-detect AI provider from API key prefix or structure.
+ * Order matters: 'sk-or-' (OpenRouter) before 'sk-' (OpenAI); 'uuid:secret' colon pattern -> Fal.ai.
  */
 export function detectProviderFromKey(rawKey: string): ProviderId | null {
   const key = rawKey.trim();
@@ -133,6 +195,7 @@ export function detectProviderFromKey(rawKey: string): ProviderId | null {
   if (key.startsWith('xai-')) return 'grok';
   if (key.startsWith('sk-or-')) return 'openrouter';
   if (key.startsWith('sk-')) return 'openai';
+  if (/^[A-Za-z0-9_-]{4,}:[A-Za-z0-9_.-]{6,}$/.test(key)) return 'fal';
   return null;
 }
 
@@ -141,7 +204,10 @@ export interface ParsedApiKeysResult {
   unknown: string[];
 }
 
-export function parseMultiApiKeys(rawText: string): ParsedApiKeysResult {
+export function parseMultiApiKeys(
+  rawText: string,
+  forcedProviderId?: ProviderId | 'auto'
+): ParsedApiKeysResult {
   const detectedMap = new Map<ProviderId, string>();
   const unknown: string[] = [];
 
@@ -157,6 +223,11 @@ export function parseMultiApiKeys(rawText: string): ParsedApiKeysResult {
       .trim();
 
     if (!candidate) continue;
+
+    if (forcedProviderId && forcedProviderId !== 'auto') {
+      detectedMap.set(forcedProviderId, candidate);
+      continue;
+    }
 
     const providerId = detectProviderFromKey(candidate);
     if (providerId) {
@@ -176,7 +247,7 @@ export function parseMultiApiKeys(rawText: string): ParsedApiKeysResult {
 
 function sanitizeDiscoveredList(raw: unknown): DiscoveredModelEntry[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const cleaned = raw
+  return raw
     .filter(
       (item): item is DiscoveredModelEntry =>
         Boolean(item && typeof item === 'object' && typeof (item as DiscoveredModelEntry).id === 'string')
@@ -187,8 +258,9 @@ function sanitizeDiscoveredList(raw: unknown): DiscoveredModelEntry[] | undefine
       tierScore: typeof item.tierScore === 'number' ? item.tierScore : 0,
     }))
     .filter((item) => Boolean(item.id));
-  return cleaned;
 }
+
+const VALID_ASPECT_RATIOS = new Set<ImageAspectRatio>(['1:1', '3:4', '9:16', '4:3', '16:9']);
 
 export function mergeWithDefaultSettings(partial?: Partial<AppSettings> | null): AppSettings {
   const defaults = createDefaultSettings();
@@ -203,9 +275,11 @@ export function mergeWithDefaultSettings(partial?: Partial<AppSettings> | null):
           ...mergedProviders[id],
           apiKey: typeof saved.apiKey === 'string' ? saved.apiKey : '',
           chatModel:
-            typeof saved.chatModel === 'string' && saved.chatModel.trim()
-              ? saved.chatModel.trim()
-              : mergedProviders[id].defaultChatModel,
+            mergedProviders[id].imageOnly
+              ? ''
+              : typeof saved.chatModel === 'string' && saved.chatModel.trim()
+                ? saved.chatModel.trim()
+                : mergedProviders[id].defaultChatModel,
           imageModel:
             typeof saved.imageModel === 'string' && saved.imageModel.trim()
               ? saved.imageModel.trim()
@@ -240,11 +314,16 @@ export function mergeWithDefaultSettings(partial?: Partial<AppSettings> | null):
     partial.mode === 'auto' || partial.mode === 'chat' || partial.mode === 'image'
       ? partial.mode
       : defaults.mode;
+  const aspectRatio: ImageAspectRatio =
+    partial.aspectRatio && VALID_ASPECT_RATIOS.has(partial.aspectRatio)
+      ? partial.aspectRatio
+      : defaults.aspectRatio;
 
   return {
     providers: mergedProviders,
     activeProviderId,
     theme,
     mode,
+    aspectRatio,
   };
 }

@@ -4,6 +4,7 @@ import type {
   ChatMessage,
   ChatSession,
   DiagnosticErrorInfo,
+  ImageAspectRatio,
   InputMode,
   ProviderId,
   StorageStatus,
@@ -120,7 +121,7 @@ export default function App() {
     document.documentElement.classList.toggle('dark', isDark);
     const metaThemeColor = document.querySelector('meta[name="theme-color"]');
     if (metaThemeColor) {
-      metaThemeColor.setAttribute('content', isDark ? '#131026' : '#ffffff');
+      metaThemeColor.setAttribute('content', isDark ? '#0a0a0a' : '#ffffff');
     }
   }, [settings.theme]);
 
@@ -184,6 +185,13 @@ export default function App() {
     persistSettingsUpdate({
       ...settings,
       mode,
+    });
+  };
+
+  const handleChangeAspectRatio = (aspectRatio: ImageAspectRatio) => {
+    persistSettingsUpdate({
+      ...settings,
+      aspectRatio,
     });
   };
 
@@ -316,6 +324,7 @@ export default function App() {
     const effectiveMode = modeOverride ?? latestSettingsRef.current.mode;
     const isLikelyImage =
       effectiveMode === 'image' ||
+      (Boolean(activeProvider.imageOnly) && effectiveMode !== 'chat') ||
       (effectiveMode === 'auto' && checkFastImagePrefix(promptText).matched);
 
     setGeneratingLabel(isLikelyImage ? 'Đang tạo hình ảnh...' : 'Đang xử lý...');
@@ -328,11 +337,13 @@ export default function App() {
       const result = await executeUserPrompt({
         userInput: promptText,
         mode: effectiveMode,
+        aspectRatio: latestSettingsRef.current.aspectRatio,
         historyWithUserMessage: targetSession.messages,
         provider: activeProvider,
+        allProviders: latestSettingsRef.current.providers,
         signal: controller.signal,
         onStatusChange: (label) => setGeneratingLabel(label),
-        onModelsDiscovered: (discovery) => handleModelsDiscovered(activeProvider.id, discovery),
+        onModelsDiscovered: handleModelsDiscovered,
       });
 
       const assistantMessage: ChatMessage = {
@@ -341,7 +352,7 @@ export default function App() {
         content: result.text,
         imageDataUrl: result.imageDataUrl,
         imagePrompt: result.imagePrompt,
-        providerId: activeProvider.id,
+        providerId: result.effectiveProviderId,
         modelId: result.modelId,
         fellBack: result.fellBack,
         fallbackFromModel: result.fallbackFromModel,
@@ -557,9 +568,12 @@ export default function App() {
           <ChatInput
             value={inputText}
             mode={settings.mode}
+            aspectRatio={settings.aspectRatio}
+            activeProviderId={settings.activeProviderId}
             isGenerating={isGenerating}
             onChange={setInputText}
             onChangeMode={handleChangeMode}
+            onChangeAspectRatio={handleChangeAspectRatio}
             onSubmit={() => void handleSend()}
             onAbort={handleAbort}
           />

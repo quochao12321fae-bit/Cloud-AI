@@ -21,7 +21,11 @@ import type {
   ProviderId,
   StorageStatus,
 } from '../types';
-import { parseMultiApiKeys, PROVIDER_ORDER } from '../lib/providers';
+import {
+  parseMultiApiKeys,
+  PROVIDER_IMAGE_PRESETS,
+  PROVIDER_ORDER,
+} from '../lib/providers';
 import {
   applyDiscoveryToProvider,
   discoverProviderModels,
@@ -169,6 +173,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('api');
   const [pasteInput, setPasteInput] = useState('');
+  const [selectedAddProvider, setSelectedAddProvider] = useState<ProviderId | 'auto'>('auto');
   const [pasteFeedback, setPasteFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -178,6 +183,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     grok: false,
     openai: false,
     openrouter: false,
+    fal: false,
+    venice: false,
   });
 
   const [scanningMap, setScanningMap] = useState<Partial<Record<ProviderId, boolean>>>({});
@@ -225,6 +232,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const scanProvider = async (providerId: ProviderId, explicitConfig?: ProviderConfig) => {
     const targetConfig = explicitConfig || latestSettingsRef.current.providers[providerId];
+    if (targetConfig.imageOnly) {
+      return;
+    }
     if (!targetConfig.apiKey.trim()) {
       setScanNoticeMap((prev) => ({
         ...prev,
@@ -282,12 +292,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return;
     }
 
-    const { detected, unknown } = parseMultiApiKeys(pasteInput);
+    const { detected, unknown } = parseMultiApiKeys(pasteInput, selectedAddProvider);
     if (detected.length === 0) {
       setPasteFeedback({
         type: 'error',
         message:
-          'Không nhận diện được tiền tố khóa hợp lệ (AIza..., xai-..., sk-or-..., sk-...).',
+          'Không nhận diện được định dạng khóa hợp lệ (AIza..., xai-..., sk-or-..., sk-..., uuid:secret). Hãy chọn thủ công nhà cung cấp bên cạnh (ví dụ Venice AI hoặc Fal.ai).',
       });
       return;
     }
@@ -314,15 +324,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const detectedNames = detected.map((d) => nextProviders[d.providerId].name).join(', ');
     const unknownNote =
       unknown.length > 0 ? ` (bỏ qua ${unknown.length} chuỗi không khớp tiền tố)` : '';
+    const scannable = detected.filter((item) => !nextProviders[item.providerId].imageOnly);
 
     setPasteInput('');
     setPasteFeedback({
       type: 'success',
-      message: `Đã lưu API Key cho: ${detectedNames}${unknownNote}. Đang tự động quét model...`,
+      message:
+        scannable.length > 0
+          ? `Đã lưu API Key cho: ${detectedNames}${unknownNote}. Đang tự động quét model...`
+          : `Đã lưu API Key cho: ${detectedNames}${unknownNote}.`,
     });
 
-    // Automatically scan models for every newly added key in parallel
-    for (const item of detected) {
+    // Automatically scan models for every newly added scannable key in parallel
+    for (const item of scannable) {
       void scanProvider(item.providerId, nextProviders[item.providerId]);
     }
   };
@@ -358,6 +372,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleApiKeyBlur = (providerId: ProviderId) => {
     const provider = latestSettingsRef.current.providers[providerId];
+    if (provider.imageOnly) return;
     const trimmed = provider.apiKey.trim();
     if (trimmed.length < 12 || scanningMap[providerId]) return;
     const fp = getKeyFingerprint(trimmed);
@@ -585,12 +600,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   Dán nhanh nhiều API Key (tự động nhận diện &amp; quét model)
                 </label>
                 <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                  Dán một hoặc nhiều khóa (mỗi dòng một khóa). Hệ thống tự phân loại qua tiền tố:{' '}
+                  Dán một hoặc nhiều khóa (mỗi dòng một khóa). Tự nhận diện:{' '}
                   <span className="font-mono">AIza</span> (Gemini),{' '}
                   <span className="font-mono">xai-</span> (Grok),{' '}
                   <span className="font-mono">sk-or-</span> (OpenRouter),{' '}
-                  <span className="font-mono">sk-</span> (OpenAI) rồi tự quét và xếp hạng model từ
-                  cao xuống thấp.
+                  <span className="font-mono">sk-</span> (OpenAI),{' '}
+                  <span className="font-mono">uuid:secret</span> (Fal.ai). Với Venice AI hoặc khóa
+                  tùy chỉnh, chọn thủ công nhà cung cấp bên dưới.
                 </p>
 
                 <textarea
@@ -598,18 +614,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   rows={3}
                   value={pasteInput}
                   onChange={(e) => setPasteInput(e.target.value)}
-                  placeholder={'AIzaSy...\nxai-...\nsk-or-v1-...\nsk-...'}
+                  placeholder={'AIzaSy...\nxai-...\nxxxxxxxx-xxxx:yyyyyyyy (Fal.ai)\nVenice API Key...'}
                   className="mt-2.5 w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3.5 py-2.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-600 focus:border-zinc-400 dark:focus:border-zinc-500 focus:outline-none"
                 />
 
-                <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                <div className="mt-2.5 flex flex-wrap items-center gap-2.5">
+                  <select
+                    aria-label="Chọn nhà cung cấp cho API Key"
+                    value={selectedAddProvider}
+                    onChange={(e) =>
+                      setSelectedAddProvider(e.target.value as ProviderId | 'auto')
+                    }
+                    className="h-9 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:border-zinc-400 dark:focus:border-zinc-500 focus:outline-none cursor-pointer"
+                  >
+                    <option value="auto">Tự động nhận diện</option>
+                    {PROVIDER_ORDER.map((pid) => (
+                      <option key={pid} value={pid}>
+                        {settings.providers[pid].name}
+                      </option>
+                    ))}
+                  </select>
+
                   <button
                     type="button"
                     onClick={handleAutoDetectKeys}
                     className="inline-flex h-9 items-center gap-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 px-4 text-xs font-medium text-white dark:text-zinc-900 hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    <span>Nhận diện &amp; Quét model</span>
+                    <span>
+                      {selectedAddProvider === 'auto'
+                        ? 'Nhận diện & Lưu'
+                        : `Lưu cho ${settings.providers[selectedAddProvider].shortName}`}
+                    </span>
                   </button>
 
                   {pasteFeedback && (
@@ -716,15 +752,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </button>
                         </div>
 
-                        <button
-                          type="button"
-                          disabled={!hasKey || isScanning}
-                          onClick={() => void scanProvider(id)}
-                          className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/80 px-3.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          <RefreshCw className={`h-3.5 w-3.5 ${isScanning ? 'animate-spin' : ''}`} />
-                          <span>{isScanning ? 'Đang quét...' : 'Quét model'}</span>
-                        </button>
+                        {!provider.imageOnly && (
+                          <button
+                            type="button"
+                            disabled={!hasKey || isScanning}
+                            onClick={() => void scanProvider(id)}
+                            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/80 px-3.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${isScanning ? 'animate-spin' : ''}`} />
+                            <span>{isScanning ? 'Đang quét...' : 'Quét model'}</span>
+                          </button>
+                        )}
                       </div>
 
                       {scanNotice && (
@@ -737,6 +775,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         >
                           {scanNotice.message}
                         </p>
+                      )}
+
+                      {/* Quick-select Image Model Presets (Fal.ai FLUX / Venice AI) */}
+                      {PROVIDER_IMAGE_PRESETS[id] && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                            Chọn nhanh Image Model
+                            {provider.imageOnly ? ' (chuyên tạo ảnh không kiểm duyệt)' : ''}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {PROVIDER_IMAGE_PRESETS[id]!.map((presetModel) => {
+                              const isSelected = provider.imageModel === presetModel;
+                              return (
+                                <button
+                                  key={presetModel}
+                                  type="button"
+                                  onClick={() => updateProviderField(id, 'imageModel', presetModel)}
+                                  className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                                    isSelected
+                                      ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium'
+                                      : 'border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                                  }`}
+                                >
+                                  {presetModel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
 
                       {/* Discovered Ranked Chat & Image Model Lists */}
@@ -764,30 +831,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       )}
 
                       {/* Manual Fallback / Override Model IDs */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label
-                            htmlFor={`${id}-chat-model`}
-                            className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1"
-                          >
-                            Chat Model mặc định
-                          </label>
-                          <input
-                            id={`${id}-chat-model`}
-                            type="text"
-                            value={provider.chatModel}
-                            onChange={(e) => updateProviderField(id, 'chatModel', e.target.value)}
-                            spellCheck={false}
-                            className="h-9 w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-zinc-400 dark:focus:border-zinc-500 focus:outline-none"
-                          />
-                        </div>
+                      <div
+                        className={`grid grid-cols-1 ${
+                          provider.imageOnly ? '' : 'sm:grid-cols-2'
+                        } gap-3`}
+                      >
+                        {!provider.imageOnly && (
+                          <div>
+                            <label
+                              htmlFor={`${id}-chat-model`}
+                              className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1"
+                            >
+                              Chat Model mặc định
+                            </label>
+                            <input
+                              id={`${id}-chat-model`}
+                              type="text"
+                              value={provider.chatModel}
+                              onChange={(e) => updateProviderField(id, 'chatModel', e.target.value)}
+                              spellCheck={false}
+                              className="h-9 w-full rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:border-zinc-400 dark:focus:border-zinc-500 focus:outline-none"
+                            />
+                          </div>
+                        )}
 
                         <div>
                           <label
                             htmlFor={`${id}-image-model`}
                             className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1"
                           >
-                            Image Model mặc định
+                            {provider.imageOnly
+                              ? 'Model ID (tùy chỉnh hoặc chọn preset ở trên)'
+                              : 'Image Model mặc định'}
                           </label>
                           <input
                             id={`${id}-image-model`}

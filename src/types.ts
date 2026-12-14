@@ -1,6 +1,8 @@
-export type ProviderId = 'gemini' | 'grok' | 'openrouter' | 'openai';
+export type ProviderId = 'gemini' | 'grok' | 'openai' | 'openrouter' | 'fal' | 'venice';
 
 export type InputMode = 'auto' | 'chat' | 'image';
+
+export type ImageAspectRatio = '1:1' | '3:4' | '9:16' | '4:3' | '16:9';
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -21,6 +23,7 @@ export interface ProviderConfig {
   imageModel: string;
   defaultChatModel: string;
   defaultImageModel: string;
+  imageOnly?: boolean;
   discoveredChatModels?: DiscoveredModelEntry[];
   discoveredImageModels?: DiscoveredModelEntry[];
   preferredChatModel?: string;
@@ -92,6 +95,7 @@ export interface AppSettings {
   activeProviderId: ProviderId;
   theme: ThemeMode;
   mode: InputMode;
+  aspectRatio: ImageAspectRatio;
 }
 
 export interface BackupPayload {

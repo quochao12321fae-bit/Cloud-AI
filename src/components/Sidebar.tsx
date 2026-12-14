@@ -229,7 +229,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           src="./icons/icon-192.png"
           alt="Lumina AI"
           referrerPolicy="no-referrer"
-          className="h-7 w-7 rounded-lg object-cover ring-1 ring-black/10 dark:ring-white/10 shrink-0"
+          className="h-7 w-7 rounded-lg object-cover bg-[#0a0a0a] ring-1 ring-black/10 dark:ring-white/10 shrink-0"
         />
         <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 whitespace-nowrap truncate">
           Lumina AI

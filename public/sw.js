@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lumina-ai-pwa-v2';
+const CACHE_NAME = 'lumina-ai-pwa-v3';
 
 const PRECACHE_ASSETS = [
   './',
@@ -8,6 +8,7 @@ const PRECACHE_ASSETS = [
   './icons/favicon-32x32.png',
   './icons/icon-192.png',
   './icons/icon-512.png',
+  './icons/maskable-icon.png',
   './icons/apple-touch-icon.png',
 ];
 
@@ -16,6 +17,9 @@ const API_HOST_BYPASS = [
   'api.x.ai',
   'api.openai.com',
   'openrouter.ai',
+  'fal.run',
+  'fal.media',
+  'api.venice.ai',
 ];
 
 self.addEventListener('install', (event) => {
